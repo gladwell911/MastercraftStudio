@@ -8,7 +8,7 @@ from agy_acp import AGY_MODEL_ID, AgyError
 from chat_client import is_openrouter_claude_model, read_openrouter_claude_attachments
 from chat_store import ChatStore
 from claudecode_client import DEFAULT_CLAUDECODE_MODEL, is_claudecode_model
-from codex_client import codex_cli_config_for_model, is_codex_model, normalize_codex_service_tier
+from codex_client import is_codex_model, normalize_codex_service_tier
 from kimi_server_client import is_kimi_model
 from mc_frame_presentation import _finite_timestamp
 from mc_frame_settings import DEFAULT_MODEL_ID, MODEL_IDS, REQUESTING_TEXT, STARTUP_DEFAULT_MODEL_ID
@@ -1071,19 +1071,18 @@ class ChatRequestsMixin:
         tool = tool_for_route(route)
         if tool not in TOOL_SETTING_FIELDS or tool_for_route((chat or {}).get("model")) != tool:
             return None, ""
-        include_legacy_only = (
-            tool == "codex" and bool(self._codex_settings_catalog) and bool(codex_cli_config_for_model(route))
-        )
         pending, _ = self._chat_tool_settings_selection(
-            chat, tool, route, turns, include_legacy_only=include_legacy_only,
+            chat, tool, route, turns, include_native_defaults=False,
         )
         if not pending:
             return None, ""
         options, error = self._remote_tool_settings_catalog(chat, tool)
         if options is None:
+            if tool == "codex":
+                raise ToolSettingsUnavailable(f"{error or '正在读取工具目录'}，本次未发送，请稍后重试。")
             raise ToolSettingsUnavailable(error or "正在读取工具目录，请稍后重试")
         effective = effective_tool_settings(tool, options, pending)
-        if include_legacy_only and not effective["model"]:
+        if tool == "codex" and not effective["model"]:
             raise ToolSettingsUnavailable("Codex 没有可用的默认模型，请选择模型或检查 Codex 配置。")
         return effective, tool_settings_fallback_notice(tool, pending, effective)
 
@@ -1095,7 +1094,8 @@ class ChatRequestsMixin:
                                          client_send_id: str = "", attachments=None,
                                          attachment_scope: tuple = (), active: bool = False,
                                          prepared_attachments=None, source: str = "rc",
-                                         expected_kimi_prompt_id: str = "", prepared_chat=None) -> tuple[bool, str]:
+                                         expected_kimi_prompt_id: str = "", expected_codex_turn_id: str = "",
+                                         prepared_chat=None) -> tuple[bool, str | ToolSettingsUnavailable]:
         """Accept a remote turn for the resolved chat without changing the local draft."""
         owner_id = str((chat or {}).get("id") or "").strip()
         if self._clear_pending_for(owner_id):
@@ -1135,7 +1135,7 @@ class ChatRequestsMixin:
             settings, settings_notice = (self._remote_submission_tool_settings(chat, resolved_model, turns)
                                          if source == "rc" else (None, ""))
         except ToolSettingsUnavailable as exc:
-            return False, str(exc)
+            return False, exc if is_codex_model(resolved_model) else str(exc)
         agy_queued = False
         if resolved_model == AGY_MODEL_ID:
             try:
@@ -1165,6 +1165,8 @@ class ChatRequestsMixin:
             turn["terminal_notification_pair"] = self._read_pair_id()
         if expected_kimi_prompt_id and not self._kimi_tool_turn_will_queue(settings or {}, turns):
             turn["kimi_expected_prompt_id"] = expected_kimi_prompt_id
+        if expected_codex_turn_id:
+            turn["codex_expected_turn_id"] = expected_codex_turn_id
         if attachments:
             turn["attachments"] = attachments
             turn["remote_attachment_source"] = list(attachment_scope[:2])
@@ -1281,7 +1283,8 @@ class ChatRequestsMixin:
         return True, ""
 
     def _submit_question(self, question: str, source: str = "local", model: str | None = None, chat_id: str = "", *,
-                         client_send_id: str = "", _verified_attachments=None, _tool_settings=None) -> tuple[bool, str]:
+                         client_send_id: str = "", expected_codex_turn_id: str = "",
+                         _verified_attachments=None, _tool_settings=None) -> tuple[bool, str | ToolSettingsUnavailable]:
         if getattr(self, "_closing", False):
             return False, "程序正在关闭"
         if self._clear_pending_for(chat_id or self._visible_clear_owner()):
@@ -1303,11 +1306,12 @@ class ChatRequestsMixin:
         if (candidate or {}).get("agy_workspace") and not model:
             model = AGY_MODEL_ID
         resolved_model = bindings.app.normalize_model_id(model or self._resolve_current_model() or "")
-        if tool_settings is None and source == "remote-ws":
+        codex_command = is_codex_model(resolved_model) and not requested_attachments and self._parse_codex_local_command(q)
+        if tool_settings is None and source == "remote-ws" and not codex_command:
             try:
                 tool_settings, settings_notice = self._remote_submission_tool_settings(candidate, resolved_model, candidate_turns)
             except ToolSettingsUnavailable as exc:
-                return False, str(exc)
+                return False, exc if is_codex_model(resolved_model) else str(exc)
         if (tool_settings and tool_settings.get("tool") == "agy"
                 and is_codex_model((candidate or {}).get("model"))):
             result = self._start_agy_handoff(candidate, candidate_turns, q, tool_settings, requested_attachments)
@@ -1681,6 +1685,8 @@ class ChatRequestsMixin:
             turn["clear_revision"] = getattr(self, "_clear_resend_revision", None)
         if is_codex_model(resolved_model):
             turn["codex_service_tier"] = codex_service_tier
+            if expected_codex_turn_id:
+                turn["codex_expected_turn_id"] = expected_codex_turn_id
         if tool_settings and tool_settings["tool"] != "other":
             turn["tool_settings"] = tool_settings
         self.active_session_turns.append(turn)

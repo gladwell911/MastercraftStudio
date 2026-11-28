@@ -665,7 +665,7 @@ def test_remote_codex_speed_change_queues_with_snapshot(frame, monkeypatch, wait
         ("supported", "medium", "supported", "medium"),
         ("gpt-5.3-codex-spark", "medium", "gpt-5.3-codex-spark", "medium"),
         ("gpt-5.3-codex-spark", "high", "gpt-5.3-codex-spark", "high"),
-        (None, None, "gpt-5.3-codex-spark", "high"),
+        (None, None, "supported", "medium"),
     ],
     ids=["retired-model", "retired-effort", "valid-route", "cold-catalog"],
 )
@@ -701,7 +701,21 @@ for line in sys.stdin:
     monkeypatch.delenv("CODEX_HOME", raising=False)
     monkeypatch.setattr("codex_client.resolve_codex_launch_command",
                         lambda: [sys.executable, "-u", str(server), str(trace)])
-    monkeypatch.setattr(frame, "_request_codex_settings_catalog", lambda: None)
+    catalog_started = threading.Event()
+    catalog_release = threading.Event()
+    catalog_reads = []
+    def read_catalog(_client):
+        catalog_reads.append(True)
+        catalog_started.set()
+        if not catalog_release.wait(10):
+            raise RuntimeError("test catalog not released")
+        return {
+            "models": [{"model": expected_model,
+                        "supportedReasoningEfforts": [{"reasoningEffort": expected_effort}],
+                        "defaultReasoningEffort": expected_effort}],
+            "modes": [], "default_model": expected_model,
+        }
+    monkeypatch.setattr("mc_frame_tool_settings.CodexAppServerClient.read_tool_settings_catalog", read_catalog)
     if listed_model:
         frame._apply_codex_settings_catalog({
             "models": [{"model": listed_model,
@@ -742,6 +756,18 @@ for line in sys.stdin:
             assert frame._remote_api_tool_settings_get_ui(owner)[1]["settings"] == {
                 "model": expected_model, "effort": expected_effort, "speed": "standard", "mode": "default",
             }
+        else:
+            for _ in range(2):
+                status, response = frame._remote_api_message_ui({**owner, "text": "Continue the old chat"})
+                assert (status, response["accepted"], response.get("error")) == (409, False, "tool_catalog_unavailable")
+                assert catalog_started.wait(1)
+                assert not trace.exists()
+                assert not finished.is_set()
+                assert len(frame.chat_store.load_chat(old["id"])["turns"]) == 1
+            assert len(catalog_reads) == 1
+            catalog_release.set()
+            wait_for_wx(lambda: frame._remote_api_tool_settings_get_ui(owner)[1].get("status") == "ready",
+                        "Codex catalog available for the manual retry")
         assert frame._remote_api_message_ui({**owner, "text": "Continue the old chat"})[0] == 200
         wait_for_wx(finished.is_set, "Codex completes the app-server start request")
         wire = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
@@ -754,29 +780,42 @@ for line in sys.stdin:
             read, = [message["params"] for message in wire if message.get("method") == "thread/read"]
             assert read["threadId"] == old["codex_thread_id"]
         turn, = [message["params"] for message in wire if message.get("method") == "turn/start"]
-        assert turn.get("model") == listed_model
-        assert turn.get("effort") == listed_effort
+        assert turn.get("model") == expected_model
+        assert turn.get("effort") == expected_effort
         fell_back = expected_effort != "high"
         assert any(event.get("type") == "status" and "已不可用" in event.get("text", "")
                    for event in events) == fell_back
     finally:
+        catalog_release.set()
         runtime.close()
 
 
-@pytest.mark.parametrize("retired", [False, True])
-def test_legacy_codex_followup_queues_only_if_catalog_retires_running_settings(frame, monkeypatch, wait_for_wx, retired):
+@pytest.mark.parametrize("change", [
+    "inherited", "restored", "retired", "model", "effort", "speed", "mode", "snapshot", "native-config",
+])
+def test_legacy_codex_followup_uses_effective_settings(frame, monkeypatch, wait_for_wx, change):
+    retired = change == "retired"
     route = "codex/gpt-5.3-codex-spark-high"
     model = "supported" if retired else "gpt-5.3-codex-spark"
     effort = "medium" if retired else "high"
     frame._apply_codex_settings_catalog({
-        "models": [{"model": model, "supportedReasoningEfforts": [{"reasoningEffort": effort}],
-                    "defaultReasoningEffort": effort}],
-        "modes": [], "default_model": model,
+        "models": [
+            {"model": value, "supportedReasoningEfforts": [
+                {"reasoningEffort": level} for level in dict.fromkeys([effort, "medium"])],
+             "additionalSpeedTiers": ["fast"], "defaultReasoningEffort": effort}
+            for value in dict.fromkeys([model, "supported"])
+        ],
+        "modes": [{"mode": "plan"}], "default_model": model,
     }, "")
     owner = "old-codex-run"
     assert frame._remote_api_new_chat_ui({"chat_id": owner, "model": route})[0] == 200
     prior = {"question": "Old request", "model": route, "request_status": "running",
              "codex_turn_id": "running-legacy"}
+    if change == "snapshot":
+        prior["tool_settings"] = {"tool": "codex", "model": model, "effort": effort,
+                                  "speed": "standard", "mode": "default"}
+    if change == "native-config":
+        frame._current_chat_state["codex_user_home"] = True
     frame.active_session_turns.append(prior)
     frame.active_codex_turn_active = True
     frame.active_codex_turn_id = prior["codex_turn_id"]
@@ -793,14 +832,109 @@ def test_legacy_codex_followup_queues_only_if_catalog_retires_running_settings(f
 
     monkeypatch.setattr(frame, "_get_or_create_codex_client", lambda *_: Worker())
     monkeypatch.setattr(frame, "_request_codex_chat_information", lambda *_: None)
-    assert frame._remote_api_message_ui({"chat_id": owner, "text": "Continue"})[0] == 200
+    edits = {
+        "model": {"model": "supported"}, "effort": {"effort": "medium"},
+        "speed": {"speed": "fast"}, "mode": {"mode": "plan"},
+        "restored": {"effort": "medium"}, "snapshot": {"effort": "medium"}, "native-config": {"effort": "high"},
+    }
+    if change in edits:
+        assert frame._remote_api_tool_settings_set_ui({"chat_id": owner, "settings": edits[change]})[0] == 200
+    if change in {"restored", "snapshot"}:
+        assert frame._remote_api_tool_settings_set_ui({"chat_id": owner, "settings": {"effort": "high"}})[0] == 200
+    assert frame._remote_api_message_ui({
+        "chat_id": owner, "text": "Wrong owner", "expected_native_turn_id": "ended-legacy",
+    })[0] == 409
+    assert frame.active_session_turns == [prior]
+    assert frame._remote_api_message_ui({
+        "chat_id": owner, "text": "Continue", "expected_native_turn_id": "running-legacy",
+    })[0] == 200
     followup = frame.active_session_turns[-1]
-    if retired:
+    if change in {"retired", "model", "effort", "speed", "mode", "native-config"}:
         assert followup["request_status"] == "queued"
-        assert followup["tool_settings"]["model"] == model
+        assert {key: followup["tool_settings"][key] for key in edits.get(change, {"model": model})} == edits.get(
+            change, {"model": model},
+        )
+        assert not dispatched
     else:
         wait_for_wx(lambda: dispatched, "Native legacy follow-up uses the running turn")
         assert dispatched[-1]["should_steer"] is True
+        assert dispatched[-1]["turn_id"] == "running-legacy"
+        assert dispatched[-1]["require_existing_turn"] is True
+
+
+@pytest.mark.parametrize("speed", ["", "fast"])
+def test_old_codex_speed_only_and_native_defaults_in_cold_catalog(frame, monkeypatch, wait_for_wx, speed):
+    owner = {"id": "legacy-speed", "title": "Old", "model": DEFAULT_CODEX_MODEL}
+    if speed:
+        owner["codex_service_tier"] = speed
+    frame.chat_store.upsert_chat(owner)
+    frame.archived_chats = frame.chat_store.list_chat_summaries()
+    reads = []
+
+    def read_catalog(_client):
+        reads.append(True)
+        if len(reads) == 1:
+            raise RuntimeError("Temporary directory failure")
+        return {
+            "models": [{"model": "available", "additionalSpeedTiers": ["fast"]}],
+            "modes": [], "default_model": "available",
+        }
+
+    sent = []
+    class Worker:
+        def start(self):
+            pass
+
+        def start_turn(self, **payload):
+            sent.append(payload)
+            return "legacy-speed-request"
+
+    monkeypatch.setattr(frame, "_get_or_create_codex_client", lambda *_: Worker())
+    monkeypatch.setattr("mc_frame_tool_settings.CodexAppServerClient.read_tool_settings_catalog", read_catalog)
+    body = {"chat_id": owner["id"], "text": "Continue"}
+    if speed:
+        status, response = frame._remote_api_message_ui(body)
+        assert (status, response["error"]) == (409, "tool_catalog_unavailable")
+        wait_for_wx(lambda: frame._codex_settings_catalog_error, "the first directory read failed")
+        status, response = frame._remote_api_message_ui(body)
+        assert (status, response["error"]) == (409, "tool_catalog_unavailable")
+        assert "无法读取" in response["message"]
+        assert sent == []
+        wait_for_wx(lambda: frame._codex_settings_catalog, "a new directory read can recover")
+    assert frame._remote_api_message_ui(body)[0] == 200
+    wait_for_wx(lambda: sent, "worker gets one submission")
+    assert len(reads) == (2 if speed else 0)
+    assert sent[0]["tool_settings"].get("speed", "") == speed
+
+
+def test_remote_codex_stop_uses_the_running_turn_without_a_catalog(frame, monkeypatch, wait_for_wx):
+    route = "codex/gpt-5.4-medium"
+    owner = "codex-stop-with-cold-directory"
+    directory_requests = []
+    monkeypatch.setattr(frame, "_request_codex_settings_catalog", lambda: directory_requests.append(True))
+    assert frame._remote_api_new_chat_ui({"chat_id": owner, "model": route})[0] == 200
+    frame.active_codex_thread_id = "legacy-thread"
+    frame.active_codex_turn_id = "active-turn"
+    frame.active_codex_turn_active = True
+    frame._current_chat_state.update(codex_terminal_thread="legacy-thread", codex_thread_id="legacy-thread",
+                                     codex_turn_id="active-turn", codex_turn_active=True)
+    directory_requests.clear()
+    interrupts = []
+
+    class Worker:
+        def interrupt_turn(self, thread, turn, **scope):
+            interrupts.append((thread, turn, scope))
+
+    frame._codex_clients[owner] = Worker()
+    assert frame._remote_api_message_ui({
+        "chat_id": owner, "text": "/stop", "expected_native_turn_id": "previous-turn",
+    })[0] == 409
+    assert frame._remote_api_message_ui({
+        "chat_id": owner, "text": "/stop", "expected_native_turn_id": "active-turn",
+    })[0] == 200
+    wait_for_wx(lambda: interrupts, "the original running Codex turn was interrupted")
+    assert interrupts == [("legacy-thread", "active-turn", {"chat_id": owner, "model": route})]
+    assert directory_requests == []
 
 
 @pytest.mark.parametrize("catalog_first", [True, False])

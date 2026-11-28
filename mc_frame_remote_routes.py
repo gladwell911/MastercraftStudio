@@ -849,6 +849,8 @@ class RemoteRoutesMixin:
         try:
             settings, _ = self._remote_submission_tool_settings(target, model, turns or None)
         except ToolSettingsUnavailable as exc:
+            if is_codex_model(model):
+                return 409, {"accepted": False, "error": exc.code, "message": str(exc)}
             return 409, {"accepted": False, "error": str(exc)}
         agy_queued = False
         if model == AGY_MODEL_ID:
@@ -860,7 +862,7 @@ class RemoteRoutesMixin:
             queued = False
             if settings and is_codex_model(model):
                 incoming = {"tool_settings": settings}
-                self._prepare_codex_tool_turn(incoming, turns)
+                self._prepare_codex_tool_turn(incoming, turns, native_user_config=bool(target.get("codex_user_home")))
                 queued = incoming.get("codex_settings_force_new", False)
             elif is_kimi_model(model):
                 queued = self._kimi_tool_turn_will_queue(settings or {}, turns)
@@ -896,6 +898,8 @@ class RemoteRoutesMixin:
         )
         if not accepted:
             store.release_remote_attachment_send(scope)
+            if isinstance(message, ToolSettingsUnavailable):
+                return 409, {"accepted": False, "error": message.code, "message": str(message)}
             return 400, {"accepted": False, "error": message}
         self._push_remote_state(chat_id)
         self._push_remote_history_changed(chat_id)
@@ -965,15 +969,19 @@ class RemoteRoutesMixin:
                 if control is not None:
                     ok, message = control
                     return 200 if ok else 409, {"accepted": ok, "chat_id": owner, "message": message}
-        if isinstance(preview_chat, dict) and preview_chat.get("codex_terminal_thread"):
+        expected_codex_turn = {}
+        if isinstance(preview_chat, dict) and is_codex_model(self._model_for_chat_selection(preview_chat)):
             expected_turn = str(payload.get("expected_native_turn_id") or "")
             target_owner = str(preview_chat.get("id") or "")
-            if text == "/stop" and is_codex_model(model):
+            if text == "/stop" and is_codex_model(model) and preview_chat.get("codex_terminal_thread"):
                 ok, message = self._stop_shared_codex_turn(preview_chat, expected_turn)
                 return 200 if ok else 409, {"accepted": ok, "chat_id": target_owner, "message": message}
-            if expected_turn and (not preview_chat.get("codex_turn_active")
+            if expected_turn and (not is_codex_model(model)
+                                  or not self._codex_should_steer_turn(preview_chat, archived_target is None)
                                   or self._codex_turn_id_for_chat(preview_chat) != expected_turn):
                 return 409, {"accepted": False, "chat_id": target_owner, "message": "此 Codex 回合已结束或已更换。"}
+            if expected_turn and not self._parse_codex_local_command(text):
+                expected_codex_turn["expected_codex_turn_id"] = expected_turn
         if isinstance(preview_chat, dict) and is_kimi_model(self._model_for_chat_selection(preview_chat)):
             expected_prompt = str(payload.get("expected_native_turn_id") or "")
             target_owner = str(preview_chat.get("id") or "")
@@ -1022,9 +1030,14 @@ class RemoteRoutesMixin:
                 active=archived_target is None,
             )
         elif archived_target is not None:
-            ok, message = self._submit_archived_remote_question(archived_target, text, model, client_send_id=str(payload.get("client_send_id") or ""))
+            ok, message = self._submit_archived_remote_question(
+                archived_target, text, model, client_send_id=str(payload.get("client_send_id") or ""), **expected_codex_turn,
+            )
         else:
-            ok, message = self._submit_question(text, source="remote-ws", model=model, chat_id=chat_id, client_send_id=str(payload.get("client_send_id") or ""))
+            ok, message = self._submit_question(
+                text, source="remote-ws", model=model, chat_id=chat_id,
+                client_send_id=str(payload.get("client_send_id") or ""), **expected_codex_turn,
+            )
         restore_previous_owner = False
         if restore_previous_owner and previous_owner_id in {
             str((chat or {}).get("id") or "").strip() for chat in self.archived_chats if isinstance(chat, dict)
@@ -1068,6 +1081,8 @@ class RemoteRoutesMixin:
                 self._push_remote_history_changed(chat_id)
         if restore_previous_owner and previous_focus is not None and bindings.app.threading.current_thread() is bindings.app.threading.main_thread():
             previous_focus.SetFocus()
+        if isinstance(message, ToolSettingsUnavailable):
+            return 409, {"accepted": False, "error": message.code, "message": str(message), "chat_id": chat_id}
         response = {"accepted": ok, "message": message, "chat_id": chat_id, "model": model}
         if ok and isinstance(target_chat, dict):
             correlation = str(payload.get("client_send_id") or "")

@@ -35,7 +35,7 @@ TOOL_SETTING_FIELDS = {
 
 
 class ToolSettingsUnavailable(ValueError):
-    pass
+    code = "tool_catalog_unavailable"
 
 
 def tool_settings_fallback_notice(tool, selected, effective):
@@ -263,7 +263,7 @@ class ChatToolSettingsMixin:
             return load(owner, tool)
         return None
 
-    def _chat_tool_settings_selection(self, chat, tool, route, turns=None, *, include_legacy_only=True):
+    def _chat_tool_settings_selection(self, chat, tool, route, turns=None, *, include_native_defaults=True):
         pending = self._saved_chat_tool_settings(chat, tool)
         last_turn = None if pending else self._last_chat_tool_settings(chat, tool, turns)
         selected = dict(pending or last_turn or {})
@@ -272,13 +272,18 @@ class ChatToolSettingsMixin:
             selected = self._tool_defaults(tool)
             if tool == "codex" and selected.get("model"):
                 selected["explicit"] = True
-        if not include_legacy_only and not any(selected.get(key) for key in TOOL_SETTING_FIELDS[tool]):
-            # A chat with no recorded choices can keep its native dispatch defaults.
-            return {}, allow_fallback
+        legacy = {}
         if tool == "codex":
             config = codex_cli_config_for_model(route)
             legacy = {"model": config.get("model"), "effort": config.get("model_reasoning_effort"),
                       "speed": self._codex_service_tier_for_chat(chat) or "standard"}
+        if not include_native_defaults:
+            has_selection = any(selected.get(key) for key in TOOL_SETTING_FIELDS[tool])
+            has_preset = legacy.get("model") or legacy.get("effort") or legacy.get("speed") == "fast"
+            # A chat with no recorded choices can keep its native dispatch defaults.
+            if not (has_selection or has_preset):
+                return {}, allow_fallback
+        if tool == "codex":
             inherited = {key: value for key, value in legacy.items() if key not in selected}
             selected.update(inherited)
             if last_turn:
