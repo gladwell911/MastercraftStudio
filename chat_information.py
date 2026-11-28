@@ -32,13 +32,17 @@ def quota_reset_passed(value: object) -> bool:
     return reset is not None and reset <= datetime.now(reset.tzinfo)
 
 
-def format_quota_reset_time(value: object) -> str | None:
+def format_quota_reset_time(value: object, *, relative_day: bool = False) -> str | None:
     """Format a provider's Unix seconds or offset-aware timestamp in local time."""
     reset = _quota_reset_datetime(value)
     if reset is None:
         return None
     today = datetime.now().date()
-    week_offset = ((reset.date() - today).days + today.weekday()) // 7
+    days_until_reset = (reset.date() - today).days
+    if relative_day and days_until_reset in (0, 1):
+        day = "今天" if days_until_reset == 0 else "明天"
+        return f"{day} {reset.hour:02d}点{reset.minute:02d}分"
+    week_offset = (days_until_reset + today.weekday()) // 7
     weekday = "一二三四五六日"[reset.weekday()]
     prefix = {-1: "上", 0: "", 1: "下"}.get(week_offset)
     day = f"{prefix}周{weekday}" if prefix is not None else f"{reset.year}年{reset.month}月{reset.day}日 周{weekday}"
@@ -58,6 +62,10 @@ class ChatInformationSubscriptions:
         for key, subscription in list(self.subscriptions.items()):
             if now - subscription["touched"] > 120:
                 self.subscriptions.pop(key, None)
+
+    def observed_chat_ids(self) -> set[str]:
+        self.prune()
+        return {subscription["chat_id"] for subscription in self.subscriptions.values()}
 
     def interested(self, chat_id):
         self.prune()

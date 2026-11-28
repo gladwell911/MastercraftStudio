@@ -142,7 +142,7 @@ def test_ui_automation_native_listbox_arrow_key_reaches_context_usage_row(frame,
     assert frame.answer_meta[frame.answer_list.GetSelection()][0] == "user"
 
 
-def test_ui_automation_history_switch_uses_stored_context_usage_then_cli_unknown(frame):
+def test_ui_automation_history_switch_displays_only_totals_for_codex(frame):
     frame.Show()
     frame.active_chat_id = "chat-active"
     frame.current_chat_id = "chat-active"
@@ -166,6 +166,7 @@ def test_ui_automation_history_switch_uses_stored_context_usage_then_cli_unknown
             "title": "stored",
             "turns": [{"question": "stored q", "answer_md": "stored a", "model": "codex/main", "created_at": 2.0}],
             "context_usage": _usage(used=44176, window=0, source="codex", exact=True, model="gpt-5-codex"),
+            "codex_session_total_tokens": 12345,
         },
     ]
 
@@ -176,13 +177,11 @@ def test_ui_automation_history_switch_uses_stored_context_usage_then_cli_unknown
     frame.view_mode = "history"
     frame.view_history_id = "chat-codex"
     frame._render_answer_list()
-    assert all(meta[0] != "context_usage" for meta in frame.answer_meta)
-    assert frame.answer_meta[0][0] == "time"
+    assert frame.answer_list.GetString(0) == "累计暂无"
 
     frame.view_history_id = "chat-stored"
     frame._render_answer_list()
-    assert all(meta[0] != "context_usage" for meta in frame.answer_meta)
-    assert frame.answer_meta[0][0] == "time"
+    assert frame.answer_list.GetString(0) == "累计 12345"
 
 
 def test_ui_automation_context_row_selection_survives_visible_history_usage_refresh(frame, monkeypatch):
@@ -197,6 +196,7 @@ def test_ui_automation_context_row_selection_survives_visible_history_usage_refr
         {
             "id": "chat-visible",
             "title": "visible",
+            "codex_session_total_tokens": 52340,
             "context_usage": _usage(used=40000, window=258400, source="codex", exact=True, model="gpt-5-codex"),
             "turns": [
                 {
@@ -216,23 +216,23 @@ def test_ui_automation_context_row_selection_survives_visible_history_usage_refr
 
     frame._render_answer_list()
     frame.answer_list.SetSelection(0)
-    assert frame.answer_list.GetString(0) == "40k / 258k"
+    assert frame.answer_list.GetString(0) == "累计 52340"
 
     frame._on_codex_event_for_chat(
         "chat-visible",
         main.CodexEvent(type="token_count", thread_id="thread-1", turn_id="turn-1", usage=_usage(used=44176, window=258400, source="codex", exact=True, model="gpt-5-codex")),
     )
 
-    assert frame.answer_list.GetString(0) == "40k / 258k"
+    assert frame.answer_list.GetString(0) == "累计 52340"
     assert frame.answer_list.GetSelection() == 0
     assert frame.answer_meta[0][0] == "context_usage"
 
 
 @pytest.mark.parametrize(("total", "label"), [
-    (None, "累计暂无"), (0, "累计 0k"), (999, "累计 0k"),
-    (1000, "累计 1k"), (1999, "累计 1k"),
+    (None, "累计暂无"), (0, "累计 0"), (999, "累计 999"),
+    (1000, "累计 1000"), (1999, "累计 1999"),
 ])
-def test_kimi_session_total_top_row_uses_whole_thousands(frame, total, label):
+def test_kimi_session_total_top_row_reads_exact_tokens(frame, total, label):
     frame.model_combo.SetValue("Kimi Code")
     frame.selected_model = "kimi/main"
     chat = frame._current_chat_state

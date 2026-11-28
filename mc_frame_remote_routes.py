@@ -76,8 +76,12 @@ class RemoteRoutesMixin:
             return None
         model = self._model_for_chat_selection(chat)
         provider = "codex" if is_codex_model(model) else "kimi" if is_kimi_model(model) else ""
+        if model == AGY_MODEL_ID:
+            provider = "agy"
+            owner = self._chat_information_identity(chat, model)
+        else:
+            owner = self._information_cache_owner(chat, provider) if provider else ()
         tokens = self._session_total_tokens(chat, model) if provider else None
-        owner = self._information_cache_owner(chat, provider) if provider else ()
         key = (revision, provider, owner, tokens)
         records = getattr(self, "_remote_session_usage_records", None)
         if records is None:
@@ -106,10 +110,14 @@ class RemoteRoutesMixin:
                 pass
         previous = getattr(self, "_remote_session_usage_records", {}).get(chat_id)
         usage = self._remote_session_usage(chat, revision)
-        if previous and previous[1] is usage:
+        published = getattr(self, "_remote_session_usage_published", None)
+        if published is None:
+            published = self._remote_session_usage_published = {}
+        if published.get(chat_id) == usage["stamp"]:
             return
         self._invalidate_remote_state_cache()
         if usage["supported"] or previous:
+            published[chat_id] = usage["stamp"]
             self._publish_remote_nats_event({
                 "type": "chat_session_usage", "chat_id": chat_id, "session_usage": usage,
             })

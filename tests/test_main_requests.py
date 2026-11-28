@@ -471,7 +471,7 @@ def test_new_chat_from_history_clears_history_view_and_resets_context_usage(fram
     assert frame.view_mode == "active"
     assert frame.view_history_id is None
     assert frame._pending_context_usage_by_turn == {}
-    assert "暂无" in list(frame.answer_list.GetStrings())
+    assert "累计暂无" in list(frame.answer_list.GetStrings())
 
 
 @pytest.mark.parametrize("model", ["openai/gpt-5.2", "claudecode/default", "codex/main", "openclaw/main"])
@@ -534,7 +534,7 @@ def test_new_chat_clicked_resets_context_usage_for_model_variants(frame, monkeyp
     assert frame.view_history_id is None
     assert frame._pending_context_usage_by_turn == {}
     assert frame._current_chat_state.get("context_usage") is None
-    assert frame.answer_list.GetString(0) == "暂无"
+    assert frame.answer_list.GetString(0) == "累计暂无"
 
 
 def test_submit_question_marks_turn_pending_with_recovery_metadata(frame, monkeypatch):

@@ -1589,6 +1589,22 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
             ).fetchone()
         return str(row["answer"]) if row is not None else ""
 
+    def load_agy_usage_turns(self, chat_id: str) -> list[dict]:
+        """Read AGY measurement facts for a cold chat without loading its conversation."""
+        fields = (
+            "model", "local_command", "session_id", "agy_session_id", "agy_usage_owner",
+            "agy_context_tokens", "request_status", "assistant_only", "agy_native_turn_id",
+            "_provider_request_id", "agy_prompt_usage", "agy_usage_partial",
+        )
+        properties = ", ".join(f"'{field}', json_extract(payload_json, '$.{field}')" for field in fields)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT json_object({properties}) FROM turns "
+                "WHERE chat_id = ? AND json_extract(payload_json, '$.model') = ? ORDER BY turn_index",
+                (str(chat_id or "").strip(), AGY_MODEL_ID),
+            ).fetchall()
+        return [self._json_dict(row[0]) for row in rows]
+
     def load_turns_page(
         self,
         chat_id: str,
