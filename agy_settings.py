@@ -75,7 +75,9 @@ def control_options(options, effort_names):
         labels.insert(0, ("", "请选择模型"))
     return {"models": labels, "model_options": model_options,
             "modes": [(mode["value"], MODES.get(mode["value"], mode["label"])) for mode in modes],
-            "defaults": DEFAULTS}
+            "defaults": DEFAULTS,
+            "catalog_defaults": {key: fields[category].get("current")
+                                 for category, key in FIELDS.items() if category in fields}}
 
 
 def native_config(options, settings, effort_names):

@@ -481,8 +481,9 @@ class AgySessionsMixin:
         self.chat_store.set_meta(self._agy_workspace_preference_key(), cwd)
         self._agy_clients[chat_id] = client
 
-    def _agy_tool_settings_options(self):
-        chat = self._visible_codex_speed_chat()
+    def _agy_tool_settings_options(self, chat=None):
+        if chat is None:
+            chat = self._visible_codex_speed_chat()
         options = chat.get("agy_options") or getattr(self, "_agy_settings_catalog", ())
         return agy_settings.control_options(options, EFFORT_NAMES)
 
@@ -503,8 +504,9 @@ class AgySessionsMixin:
                 if error:
                     self.SetStatusText(f"无法读取 AGY 模型目录：{error}")
                 else:
-                    self._refresh_tool_setting_choices({key: value for key, value in self._pending_tool_settings().items()
-                                                        if value})
+                    selected = {key: value for key, value in self._pending_tool_settings().items() if value}
+                    self._refresh_tool_setting_choices(dict(selected, **self._restored_tool_settings))
+                    self._restored_tool_settings = {}
 
         def read():
             try:
@@ -545,7 +547,6 @@ class AgySessionsMixin:
             try:
                 if self._visible_clear_owner() != prior or self._current_tool() != "agy":
                     return
-                settings = {key: value for key, value in self._pending_tool_settings().items() if value}
                 self._agy_settings_catalog = fields["agy_options"]
                 fields["agy_desktop_settings"] = True
                 committed = self._on_new_chat_clicked(None, title=title, title_manual=title_manual,
@@ -553,9 +554,8 @@ class AgySessionsMixin:
                 if committed:
                     cwd = fields["agy_workspace"]
                     self._remember_agy_workspace(client, self.active_chat_id, cwd)
-                    self._refresh_tool_setting_choices(settings)
                     try:
-                        self._agy_config_for_tool_settings(fields["agy_options"], settings)
+                        self._agy_config_for_tool_settings(fields["agy_options"], self._pending_tool_settings())
                     except AgyError as exc:
                         self.SetStatusText(str(exc))
                     else:
@@ -588,6 +588,8 @@ class AgySessionsMixin:
         except AgyError as exc:
             return 400, {"accepted": False, "message": str(exc)}
         chat["agy_config"] = config
+        chat.pop("chat_tool_settings", None)
+        chat.pop("agy_desktop_settings", None)
         self.chat_store.upsert_chat(chat)
         return 200, {"accepted": True, "chat_id": chat_id}
 

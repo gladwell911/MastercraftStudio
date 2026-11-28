@@ -457,11 +457,11 @@ class CodexSessionsMixin:
         requested_tier = normalize_codex_service_tier(self.codex_speed_combo.GetValue())
         if requested_tier == previous_tier:
             return
+        self._record_desktop_tool_preferences(self._pending_tool_settings(), chat, changed=("speed",))
         tier = self._set_codex_service_tier_for_chat(chat, requested_tier)
         label = codex_service_tier_label(tier)
         if self.codex_speed_combo.GetValue() != label:
             self.codex_speed_combo.SetValue(label)
-        self._defer_chat_state_save()
         suffix = "，将在下一条 Codex 请求生效" if bool(getattr(self, "is_running", False)) else ""
         self.SetStatusText(f"Codex 速度已切换为{codex_service_tier_label(tier)}{suffix}")
         return

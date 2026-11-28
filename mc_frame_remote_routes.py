@@ -1114,7 +1114,6 @@ class RemoteRoutesMixin:
         archive_completed = False
         try:
             previous_chat_id = str(self.active_chat_id or self.current_chat_id or "").strip()
-            previous_codex_service_tier = self._current_codex_service_tier()
             archived = self._archive_active_session(quick_title=True, schedule_async_rename=True)
             archive_completed = True
             self._reset_active_codex_session_state()
@@ -1158,8 +1157,7 @@ class RemoteRoutesMixin:
                 self._current_chat_state.update(agy_fields)
             self._write_active_codex_session_state_to_chat(self._current_chat_state)
             self._write_active_kimi_session_state_to_chat(self._current_chat_state)
-            if is_codex_model(model):
-                self._current_chat_state["codex_service_tier"] = previous_codex_service_tier
+            self._inherit_chat_tool_settings(self._current_chat_state)
             on_ui_thread = bindings.app.threading.current_thread() is bindings.app.threading.main_thread()
             if on_ui_thread:
                 self.model_combo.SetValue(bindings.app.model_display_name(model))

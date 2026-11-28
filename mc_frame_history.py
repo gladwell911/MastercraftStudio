@@ -227,7 +227,7 @@ class ChatHistoryMixin:
         for field in (*AGY_CHAT_FIELDS, *NATIVE_CHAT_FIELDS, *NATIVE_USAGE_FIELDS, *CODEX_QUOTA_FIELDS, "codex_thread_id", "codex_account_id",
                       "codex_terminal_thread", "codex_terminal_host_id", *CODEX_STORAGE_FIELDS,
                       "kimi_session_id", "kimi_account_id", "kimi_verified_account_id",
-                      "kimi_information_generation"):
+                      "kimi_information_generation", "chat_tool_settings", "codex_service_tier"):
             if field in state:
                 slim[field] = copy.deepcopy(state[field])
         return slim
@@ -648,7 +648,8 @@ class ChatHistoryMixin:
                 current = self._current_chat_state if isinstance(self._current_chat_state, dict) else {}
                 merged = copy.deepcopy(summary)
                 merged.update(current)
-                for field in (*NATIVE_CHAT_FIELDS, *NATIVE_USAGE_FIELDS, *CODEX_QUOTA_FIELDS, "kimi_session_id"):
+                for field in (*NATIVE_CHAT_FIELDS, *NATIVE_USAGE_FIELDS, *CODEX_QUOTA_FIELDS, "kimi_session_id",
+                              "chat_tool_settings", "codex_service_tier"):
                     if field in summary:
                         merged[field] = copy.deepcopy(summary[field])
                 merged["id"] = self.active_chat_id
@@ -1614,7 +1615,7 @@ class ChatHistoryMixin:
             ),
         }
         archived["turns"] = turns_snapshot
-        for field in ("kimi_interaction_errors", "kimi_interaction_error"):
+        for field in ("kimi_interaction_errors", "kimi_interaction_error", "chat_tool_settings"):
             if field in self._current_chat_state:
                 archived[field] = copy.deepcopy(self._current_chat_state[field])
         for field in (*AGY_CHAT_FIELDS, *NATIVE_CHAT_FIELDS, *NATIVE_USAGE_FIELDS, *CODEX_QUOTA_FIELDS, "codex_account_id", "codex_context_generation",
