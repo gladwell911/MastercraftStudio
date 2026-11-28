@@ -656,6 +656,57 @@ def test_remote_codex_speed_change_queues_with_snapshot(frame, monkeypatch, wait
     assert started == [("first", "standard"), ("second", "fast")]
 
 
+def test_legacy_codex_route_fills_partial_settings_for_toolbar_rpc_and_worker(frame, monkeypatch, wait_for_wx):
+    frame._apply_codex_settings_catalog({
+        "models": [{"model": "other", "displayName": "Other"}, {
+            "model": "gpt-5.4", "displayName": "GPT-5.4",
+            "supportedReasoningEfforts": [
+                {"reasoningEffort": "low"}, {"reasoningEffort": "medium"},
+            ],
+            "defaultReasoningEffort": "low", "additionalSpeedTiers": ["fast"],
+        }],
+        "modes": [{"mode": "plan"}], "default_model": "other",
+    }, "")
+    old = {
+        "id": "legacy-partial", "title": "Old", "model": "codex/gpt-5.4-medium",
+        "codex_service_tier": "fast", "chat_tool_settings": {"tool": "codex", "mode": "plan"},
+    }
+    frame.chat_store.upsert_chat(old)
+    frame.chat_store.replace_turns(old["id"], [{
+        "question": "Prior", "answer_md": "Done", "request_status": "done", "model": old["model"],
+    }])
+    frame.archived_chats = frame.chat_store.list_chat_summaries()
+
+    dispatched = []
+
+    class Worker:
+        def start(self):
+            pass
+
+        def start_turn(self, **payload):
+            dispatched.append(payload)
+            return "legacy-partial-request"
+
+    monkeypatch.setattr(frame, "_get_or_create_codex_client", lambda *_: Worker())
+    owner = {"chat_id": old["id"]}
+    expected = {"model": "gpt-5.4", "effort": "medium", "speed": "fast", "mode": "plan"}
+    assert frame._remote_api_tool_settings_get_ui(owner)[1]["settings"] == expected
+    assert frame._show_history_chat(old["id"], focus_answer_list=False)
+    assert frame.model_combo.GetStringSelection() == "GPT-5.4"
+    assert frame.reasoning_combo.GetStringSelection() == "中"
+    assert frame.codex_speed_combo.GetStringSelection() == "快速"
+
+    assert frame._remote_api_message_ui({**owner, "text": "Continue the legacy chat"})[0] == 200
+    wait_for_wx(lambda: dispatched, "Codex worker receives the legacy chat settings")
+    assert {key: dispatched[-1]["tool_settings"].get(key) for key in expected} == expected
+    assert dispatched[-1]["service_tier"] == "fast"
+    assert frame._remote_api_tool_settings_set_ui({**owner, "settings": {"effort": "low"}})[1]["settings"] == {
+        **expected, "effort": "low",
+    }
+    assert frame._remote_api_tool_settings_get_ui(owner)[1]["settings"] == {**expected, "effort": "low"}
+    assert frame.reasoning_combo.GetStringSelection() == "低"
+
+
 def test_cold_legacy_tool_settings_follow_latest_answer_through_partial_save_and_send(frame, monkeypatch):
     frame._apply_codex_settings_catalog({
         "models": [{"model": "sol"}, {"model": "astra",

@@ -12,13 +12,12 @@ from agy_acp import AGY_MODEL_ID, AgyError
 from chat_client import is_openrouter_claude_model, read_openrouter_claude_attachments
 from codex_client import (
     DEFAULT_CODEX_MODEL,
-    codex_cli_config_for_model,
     codex_service_tier_label,
     is_codex_model,
     normalize_codex_service_tier,
 )
 from execution_projection import project_execution_rows
-from kimi_server_client import is_kimi_model, kimi_model_to_server_alias
+from kimi_server_client import is_kimi_model
 from native_history import allows_final_notification
 from chat_store import is_mc_owned_chat
 from mc_frame_presentation import _finite_timestamp, execution_answer_to_plain
@@ -116,8 +115,10 @@ class RemoteRoutesMixin:
         if store is not None and hasattr(store, "get_clear_reconciliation_authority"):
             try:
                 revision = store.get_clear_reconciliation_authority(chat_id)["revision"]
-            except (ValueError, RuntimeError):
-                pass
+            except (sqlite3.Error, ValueError, RuntimeError):
+                # A transient authority failure cannot erase the live provider batch
+                # or publish usage under a revision we have not verified.
+                return
         previous = getattr(self, "_remote_session_usage_records", {}).get(chat_id)
         usage = self._remote_session_usage(chat, revision)
         published = getattr(self, "_remote_session_usage_published", None)
@@ -261,7 +262,11 @@ class RemoteRoutesMixin:
 
     def _push_remote_state(self, chat_id: str | None = None) -> None:
         resolved_chat_id = chat_id or self.active_chat_id or self.current_chat_id or ""
-        status, body = self._remote_api_state_ui({"chat_id": resolved_chat_id})
+        try:
+            status, body = self._remote_api_state_ui({"chat_id": resolved_chat_id})
+        except sqlite3.Error:
+            # State delivery is best-effort while the authoritative store recovers.
+            return
         if status >= 400:
             return
         self._broadcast_remote_event(
@@ -1815,19 +1820,6 @@ class RemoteRoutesMixin:
             **self._codex_speed_payload_for_chat(chat),
         }
 
-    def _remote_tool_settings_selection(self, chat, turns, route, tool):
-        selected, _ = self._chat_tool_settings_selection(chat, tool, turns or None)
-        if tool == "codex":
-            config = codex_cli_config_for_model(route)
-            selected.setdefault("model", config.get("model"))
-            selected.setdefault("effort", config.get("model_reasoning_effort"))
-            selected.setdefault("speed", self._codex_service_tier_for_chat(chat) or "standard")
-        elif tool == "agy":
-            selected = {**self._agy_prior_tool_settings(chat), **selected}
-        elif tool == "kimi" and route != "kimi/main":
-            selected.setdefault("model", kimi_model_to_server_alias(route))
-        return selected
-
     def _remote_tool_settings_target(self, payload):
         owner = str(payload.get("chat_id") or "").strip()
         if not owner:
@@ -1885,7 +1877,7 @@ class RemoteRoutesMixin:
                 "status": "unavailable" if catalog_error else "loading",
                 "message": catalog_error or "正在读取工具目录，请稍后重试",
             }
-        selected = self._remote_tool_settings_selection(chat, turns, route, tool)
+        selected, _ = self._chat_tool_settings_selection(chat, tool, route, turns or None)
         effective = effective_tool_settings(tool, options, selected)
         body = self._remote_tool_settings_body(owner, tool, options, effective)
         if notice := tool_settings_fallback_notice(tool, selected, effective):
@@ -1907,7 +1899,7 @@ class RemoteRoutesMixin:
         options, catalog_error = self._remote_tool_settings_catalog(chat, tool)
         if options is None:
             return 409, {"accepted": False, "message": catalog_error or "正在读取工具目录，请稍后重试"}
-        selected = self._remote_tool_settings_selection(chat, turns, route, tool)
+        selected, _ = self._chat_tool_settings_selection(chat, tool, route, turns or None)
         effective = effective_tool_settings(tool, options, {**selected, **requested})
         if any(effective.get(key) != value for key, value in requested.items()):
             return 400, {"accepted": False, "message": "当前模型不支持所选设置，请重新读取目录后再试"}

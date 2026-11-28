@@ -263,18 +263,28 @@ class ChatToolSettingsMixin:
             return load(owner, tool)
         return None
 
-    def _chat_tool_settings_selection(self, chat, tool, turns=None):
+    def _chat_tool_settings_selection(self, chat, tool, route, turns=None, *, include_legacy_only=True):
         pending = self._saved_chat_tool_settings(chat, tool)
         last_turn = None if pending else self._last_chat_tool_settings(chat, tool, turns)
-        selected = pending or last_turn
-        if selected:
-            return dict(selected), pending is not None
-        defaults = self._tool_defaults(tool)
-        if tool == "agy":
-            defaults.update(self._agy_prior_tool_settings(chat))
-        if tool == "codex" and defaults.get("model"):
-            defaults["explicit"] = True
-        return defaults, True
+        selected = dict(pending or last_turn or {})
+        allow_fallback = pending is not None or not last_turn
+        if not selected:
+            selected = self._tool_defaults(tool)
+            if tool == "codex" and selected.get("model"):
+                selected["explicit"] = True
+        if not include_legacy_only and not any(selected.get(key) for key in TOOL_SETTING_FIELDS[tool]):
+            # A chat with no recorded choices can keep its native dispatch defaults.
+            return {}, allow_fallback
+        if tool == "codex":
+            config = codex_cli_config_for_model(route)
+            selected.setdefault("model", config.get("model"))
+            selected.setdefault("effort", config.get("model_reasoning_effort"))
+            selected.setdefault("speed", self._codex_service_tier_for_chat(chat) or "standard")
+        elif tool == "agy":
+            selected = {**self._agy_prior_tool_settings(chat), **selected}
+        elif tool == "kimi" and route != "kimi/main":
+            selected.setdefault("model", kimi_model_to_server_alias(route))
+        return selected, allow_fallback
 
     def _pending_tool_settings(self):
         tool = self._current_tool()
@@ -353,27 +363,21 @@ class ChatToolSettingsMixin:
     def _sync_tool_settings_from_chat(self, chat, route):
         self._select_tool_route(route)
         tool = self._current_tool()
-        selected, allow_fallback = self._chat_tool_settings_selection(chat, tool)
+        selected, allow_fallback = self._chat_tool_settings_selection(chat, tool, route)
         self._codex_settings_explicit = bool(selected.get("explicit"))
         self._restored_tool_settings = {}
         self._restored_tool_settings_fallback = allow_fallback
         self._unavailable_tool_settings.clear()
         if is_codex_model(route):
-            for key, value in codex_cli_config_for_model(route).items():
-                selected.setdefault("effort" if key == "model_reasoning_effort" else key, value)
-            selected.setdefault("speed", self._codex_service_tier_for_chat(chat) or "standard")
             if not self._codex_settings_catalog and (selected.get("model") or selected.get("effort")
                                                      or selected.get("mode") not in (None, "", "default")):
                 self._restored_tool_settings = dict(selected)
                 self._request_codex_settings_catalog()
         elif route == AGY_MODEL_ID:
-            selected = {**self._agy_prior_tool_settings(chat), **selected}
             if not self._agy_tool_settings_options().get("models") and selected:
                 self._restored_tool_settings = dict(selected)
                 self._request_agy_settings_catalog()
         elif is_kimi_model(route):
-            if route != "kimi/main":
-                selected.setdefault("model", kimi_model_to_server_alias(route))
             if not self._kimi_settings_catalog:
                 self._restored_tool_settings = dict(selected)
             self._request_kimi_settings_catalog()

@@ -1071,8 +1071,8 @@ class ChatRequestsMixin:
         tool = tool_for_route(route)
         if tool not in TOOL_SETTING_FIELDS or tool_for_route((chat or {}).get("model")) != tool:
             return None, ""
-        pending, _ = self._chat_tool_settings_selection(chat, tool, turns)
-        if not pending or not any(pending.get(key) for key in TOOL_SETTING_FIELDS[tool]):
+        pending, _ = self._chat_tool_settings_selection(chat, tool, route, turns, include_legacy_only=False)
+        if not pending:
             return None, ""
         options, error = self._remote_tool_settings_catalog(chat, tool)
         if options is None:

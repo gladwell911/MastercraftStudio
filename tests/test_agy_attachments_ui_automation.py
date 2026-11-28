@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import sqlite3
 import sys
 import time
 import threading
@@ -84,6 +85,14 @@ for line in sys.stdin:
                    content=[{"type": "diff", "path": "notes.txt", "oldText": "old\\n", "newText": "new\\n"}])
             for chunk in ("  正文𠀋\\r\\n", "内容🧪\\n" * 2100, "\\r\\nT06_END  "):
                 update("agent_message_chunk", content={"type": "text", "text": chunk})
+        elif params["prompt"][0].get("text") == "usage authority probe":
+            while not Path("emit-authority-probe").exists():
+                time.sleep(0.01)
+            update("usage_update", used=145, size=2048)
+            update("tool_call", toolCallId="first-and-only-tool", title="Authority probe", status="in_progress")
+            update("agent_message_chunk", content={"type": "text", "text": "Streaming during the usage read failure"})
+            while not Path("finish-authority-probe").exists():
+                time.sleep(0.01)
         else:
             update("agent_message_chunk", content={"type": "text", "text": "Received"})
         result = {"stopReason": "end_turn"}
@@ -92,6 +101,8 @@ for line in sys.stdin:
                                "cachedWriteTokens": 0, "thoughtTokens": 9, "totalTokens": 120}
         elif params["prompt"][0].get("text") == "usage second turn":
             result["usage"] = {"cachedReadTokens": 0, "totalTokens": 17}
+        elif params["prompt"][0].get("text") == "usage authority probe":
+            result["usage"] = {"totalTokens": 120}
     print(json.dumps({"id": request_id, "result": result}), flush=True)
 """, encoding="utf-8")
     monkeypatch.setenv("MC_AGY_EXECUTABLE", sys._base_executable)
@@ -455,6 +466,49 @@ def test_agy_rc_attachment_confirmation_and_message_retry_submit_once(
         assert resource["type"] == "resource" and resource["resource"]["text"] == "RC_RESOURCE_58E9"
     finally:
         http_service.stop()
+
+
+def test_agy_usage_authority_read_failure_preserves_streaming_answer_and_tool_step(
+    frame, tmp_path, wait_for_wx, agy_attachment_runtime, monkeypatch, capsys,
+):
+    status, chat = frame._remote_api_new_chat({"model": "agy/main", "agy_workspace": str(tmp_path)})
+    assert status == 200, chat
+    owner = chat["chat_id"]
+    publications = []
+    monkeypatch.setattr(frame, "_publish_remote_nats_event", publications.append)
+    frame.input_edit.ChangeValue("usage authority probe")
+    assert frame._on_send_clicked(None)
+
+    original = frame.chat_store.get_clear_reconciliation_authority
+    fault_reads = []
+
+    def fault(chat_id):
+        if chat_id == owner:
+            fault_reads.append(chat_id)
+            raise sqlite3.OperationalError("temporary authority read failure")
+        return original(chat_id)
+
+    def visible_tool():
+        frame._flush_chat_state_save()
+        status, body = frame._remote_api_execution_page_ui({"chat_id": owner}, secret="usage-authority-test")
+        return status == 200 and any(row["list_text"] == "执行中：Authority probe" for row in body["rows"])
+
+    with monkeypatch.context() as failing:
+        failing.setattr(frame.chat_store, "get_clear_reconciliation_authority", fault)
+        (tmp_path / "emit-authority-probe").touch()
+        wait_for_wx(visible_tool, "tool step delivered while usage authorization is unavailable")
+        wait_for_wx(lambda: any("Streaming during the usage read failure" in row
+                               for row in frame.answer_list.GetStrings()), "streaming answer delivered")
+        assert fault_reads
+        assert not any(event.get("type") == "chat_session_usage" for event in publications)
+        assert "temporary authority read failure" not in capsys.readouterr().err
+
+    (tmp_path / "finish-authority-probe").touch()
+    wait_for_wx(lambda: any(event.get("type") == "chat_session_usage" and event["chat_id"] == owner
+                           and event["session_usage"]["tokens"] == 120 for event in publications),
+                "later authorized usage publication")
+    assert frame.answer_list.GetString(0) == "累计 120"
+    assert visible_tool()
 
 
 def test_agy_native_process_rows_and_paged_literal_answer(
