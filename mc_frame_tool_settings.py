@@ -192,12 +192,15 @@ class ChatToolSettingsMixin:
         if tool not in TOOL_SETTING_FIELDS:
             return
         chosen = {key: settings[key] for key in TOOL_SETTING_FIELDS[tool] if settings.get(key)}
+        updates = chosen
         if self._restored_tool_settings:
-            chosen = dict(self._restored_tool_settings, **{key: chosen[key] for key in changed if key in chosen})
+            updates = {key: chosen[key] for key in changed if key in chosen}
+            self._restored_tool_settings.update(updates)
+            chosen = self._restored_tool_settings
             chosen = {key: chosen[key] for key in TOOL_SETTING_FIELDS[tool] if chosen.get(key)}
         store = getattr(self, "chat_store", None)
         previous_defaults = self._tool_defaults(tool)
-        defaults = {**previous_defaults, **chosen}
+        defaults = {**previous_defaults, **updates}
         if store is not None and defaults != previous_defaults:
             try:
                 store.set_meta(f"tool-defaults:{tool}", json.dumps(defaults, ensure_ascii=False))
@@ -368,11 +371,14 @@ class ChatToolSettingsMixin:
             self._tool_route = {"codex": DEFAULT_CODEX_MODEL, "agy": AGY_MODEL_ID,
                                 "kimi": "kimi/main", "other": "claudecode/default"}[tool]
             self._codex_settings_explicit = False
-            self._restored_tool_settings = self._tool_defaults(tool)
+            defaults = self._tool_defaults(tool)
+            self._restored_tool_settings = defaults if not self._tool_settings_options(tool).get("models") else {}
+            if tool == "codex" and not self._codex_settings_catalog:
+                self._restored_tool_settings = defaults
             self._restored_tool_settings_fallback = True
             self._unavailable_tool_settings.clear()
-            self._refresh_tool_setting_choices(self._restored_tool_settings)
-            if tool == "codex" and self._restored_tool_settings.get("model"):
+            self._refresh_tool_setting_choices(defaults)
+            if tool == "codex" and defaults.get("model"):
                 self._codex_settings_explicit = True
         self._on_model_changed(None)
         if tool == "codex":
