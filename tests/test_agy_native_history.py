@@ -232,13 +232,6 @@ def test_discovers_replays_and_resumes_native_history(
     requests = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
     assert "session/prompt" not in {item["method"] for item in requests}
     assert len({turn["turn_id"] for turn in frame.chat_store.load_turns(chat_id)}) == 2
-    if provider_drive_path:
-        # An older associated row keeps its original workspace across refresh.
-        legacy = frame._find_archived_chat(chat_id)
-        legacy["agy_workspace"] = legacy["native_cwd"] = "/" + project.as_posix()
-        frame.chat_store.upsert_chat(legacy)
-        assert frame.chat_store.load_chat_summary(chat_id)["agy_workspace"] == legacy["agy_workspace"]
-
     status, accepted = frame._remote_api_message_ui({"chat_id": chat_id, "text": "续聊", "model": "agy/main"})
     assert status == 200, accepted
     wait_for_wx(lambda: frame._remote_api_state_ui({"chat_id": chat_id})[1]["turns"][-1]["answer"]
@@ -260,6 +253,11 @@ def test_discovers_replays_and_resumes_native_history(
 
     # An independent terminal advanced the store after the in-process session
     # was already open. Refresh must use a fresh ACP process to replay it.
+    if provider_drive_path:
+        legacy = frame._find_archived_chat(chat_id)
+        legacy["agy_workspace"] = legacy["native_cwd"] = "/" + project.as_posix()
+        frame.chat_store.upsert_chat(legacy)
+        assert frame.chat_store.load_chat_summary(chat_id)["agy_workspace"] == legacy["agy_workspace"]
     source = json.loads(fixture.read_text(encoding="utf-8"))
     source["session"]["updatedAt"] = "2026-11-26T06:05:00Z"
     source["session"]["title"] = "新终端标题"
