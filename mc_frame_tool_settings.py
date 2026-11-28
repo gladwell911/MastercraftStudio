@@ -175,11 +175,11 @@ class ChatToolSettingsMixin:
         return self._selected_tool_value(self.tool_combo)
 
     def _tool_defaults(self, tool):
-        store = getattr(self, "chat_store", None)
-        if tool not in TOOL_SETTING_FIELDS or store is None:
+        load = getattr(getattr(self, "chat_store", None), "get_meta", None)
+        if tool not in TOOL_SETTING_FIELDS or not callable(load):
             return {}
         try:
-            saved = json.loads(store.get_meta(f"tool-defaults:{tool}") or "{}")
+            saved = json.loads(load(f"tool-defaults:{tool}") or "{}")
         except (ValueError, sqlite3.Error):
             return {}
         if not isinstance(saved, dict):
