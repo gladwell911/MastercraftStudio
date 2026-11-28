@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from http import HTTPStatus
@@ -96,6 +97,13 @@ class FileDirection(StrEnum):
     DESKTOP_TO_PHONE = "desktop_to_phone"
     PHONE_TO_DESKTOP = "phone_to_desktop"
     LOCAL = "local"
+
+
+class FileDeleteResult(StrEnum):
+    DELETED = "deleted"
+    MISSING = "missing"
+    PUBLISHING = "publishing"
+    FAILED = "failed"
 
 
 @dataclass(frozen=True)
@@ -288,6 +296,7 @@ class DesktopFileLibrary:
         self.storage_dir = Path(storage_dir)
         self._records: list[FileTransferRecord] = []
         self._record_lock = threading.RLock()
+        self._publishing_record_ids: set[str] = set()
 
     def _destination_path(self, filename: str) -> Path:
         reserved = frozenset(record.stored_path for record in self._records)
@@ -510,17 +519,38 @@ class DesktopFileLibrary:
             normalized_changes = {key: value for key, value in changes.items() if key in allowed}
             return self.add_record(record.with_status(status, **normalized_changes))
 
+    @contextmanager
+    def claim_offer_publication(self, expected: FileTransferRecord):
+        with self._record_lock:
+            record = self.get_record(expected.id)
+            claimed = (record is not None and record.access_token == expected.access_token
+                       and record.stored_path == expected.stored_path and record.stored_path.is_file()
+                       and record.id not in self._publishing_record_ids)
+            if claimed:
+                self._publishing_record_ids.add(expected.id)
+        try:
+            yield claimed
+        finally:
+            if claimed:
+                with self._record_lock:
+                    self._publishing_record_ids.remove(expected.id)
+
     def delete_record(self, record_id: str) -> bool:
+        return self.delete_record_result(record_id) == FileDeleteResult.DELETED
+
+    def delete_record_result(self, record_id: str) -> FileDeleteResult:
         with self._record_lock:
             record = self.get_record(record_id)
             if record is None:
-                return False
+                return FileDeleteResult.MISSING
+            if record.id in self._publishing_record_ids:
+                return FileDeleteResult.PUBLISHING
             try:
                 record.stored_path.unlink(missing_ok=True)
             except OSError:
-                return False
+                return FileDeleteResult.FAILED
             self._records = [item for item in self._records if item.id != record.id]
-            return True
+            return FileDeleteResult.DELETED
 
     def probe_path(self, path: Path | str) -> dict:
         target = Path(path)

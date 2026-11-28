@@ -114,16 +114,17 @@ class RemoteRoutesMixin:
                 "type": "chat_session_usage", "chat_id": chat_id, "session_usage": usage,
             })
 
-    def _publish_remote_nats_event(self, payload: dict) -> None:
+    def _publish_remote_nats_event(self, payload: dict) -> bool:
         transport = getattr(self, "_remote_nats_transport", None)
         if transport is None:
-            return
+            return False
         try:
             publish = getattr(transport, "publish_event_threadsafe", None)
             if callable(publish):
-                publish(payload)
+                return bool(publish(payload))
         except Exception:
             pass
+        return False
 
     def _broadcast_remote_event(self, payload: dict, *, retry_on_failure: bool = True,
                                 publication_deadline: float | None = None) -> bool | None:
@@ -212,7 +213,8 @@ class RemoteRoutesMixin:
                     timer.daemon = True
                     timer.start()
                 return
-        self._publish_remote_nats_event(payload)
+        published = self._publish_remote_nats_event(payload)
+        return None if retry_on_failure else published
 
     def _push_remote_attention(self, chat_id: str, kind: str, operation_id: str, text: str) -> None:
         transport = getattr(self, "_remote_nats_transport", None)
@@ -1317,10 +1319,15 @@ class RemoteRoutesMixin:
             return 400, {"error": "INVALID_COLLECTION_SECTION"}
         secret = str(self.remote_control_token or "collection")
         offset = 0
+        excluded_owner = ""
         if payload.get("cursor"):
             try:
                 cursor = ChatStore._decode_execution_cursor(str(payload["cursor"]), secret)
                 if cursor.get("revision") != revision or cursor.get("query") != query or cursor.get("section") != section:
+                    raise ValueError("STALE_COLLECTION_CURSOR")
+                # The offset applies to the SQLite rows after the first page's exclusion.
+                excluded_owner = cursor.get("excluded_owner")
+                if not isinstance(excluded_owner, str):
                     raise ValueError("STALE_COLLECTION_CURSOR")
                 offset = int(cursor["offset"])
                 if offset < 0:
@@ -1342,6 +1349,8 @@ class RemoteRoutesMixin:
         status, current = self._run_remote_ui_route(capture)
         if status != 200:
             return status, current
+        if not payload.get("cursor"):
+            excluded_owner = current.get("id", "")
         if section == "running":
             selected = [current] if current.get("id") and current.get("running") else []
             more, end = False, 0
@@ -1351,7 +1360,7 @@ class RemoteRoutesMixin:
             page_size = size - int(include_current)
             rows, more = self.chat_store.list_chat_summaries_page(limit=max(1, page_size),
                 offset=offset, query=query, pinned=section == "pinned", mc_owned_only=True,
-                exclude_chat_id=current.get("id", ""))
+                exclude_chat_id=excluded_owner)
             if page_size == 0:
                 rows, more = [], bool(rows)
             end = offset + len(rows)
@@ -1375,7 +1384,7 @@ class RemoteRoutesMixin:
         if revision != int(getattr(self, "_remote_collection_revision", 0)):
             return 409, {"error": "STALE_COLLECTION_REVISION", "recovery": "REFRESH_COLLECTION"}
         cursor = ChatStore._execution_cursor_token({"revision": revision, "query": query,
-            "section": section, "offset": end}, secret) if more else ""
+            "section": section, "offset": end, "excluded_owner": excluded_owner}, secret) if more else ""
         return 200, {"accepted": True, "chats": summaries, "partial": True, "has_more": more,
                      "next_cursor": cursor, "collection_revision": revision, "section": section}
 

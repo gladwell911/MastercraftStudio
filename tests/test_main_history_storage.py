@@ -205,6 +205,8 @@ def test_save_load_preserves_context_usage_for_active_and_archived_chats(tmp_pat
                 "updated_at": 2.0,
             }
         ]
+        first._mark_chat_metadata_dirty(first.archived_chats[0])
+        first._mark_chat_turns_dirty("chat-archived")
         first._save_state()
     finally:
         first.Destroy()
@@ -665,6 +667,8 @@ def test_save_state_persists_chats_to_chat_store(frame, tmp_path):
     frame.archived_chats = [
         {"id": "chat-old", "title": "old", "turns": [{"question": "old q", "answer_md": "old a"}]},
     ]
+    frame._mark_chat_metadata_dirty(frame.archived_chats[0])
+    frame._mark_chat_turns_dirty("chat-old")
 
     frame._save_state()
 
@@ -845,6 +849,7 @@ def test_refresh_history_normalizes_legacy_placeholder_title(frame):
 
 
 def test_load_state_keeps_current_summary_but_projects_one_history_row(frame, monkeypatch):
+    frame.chat_store.upsert_chat({"id": "chat-current", "title": "summary current", "updated_at": 2.0})
     frame.state_path.write_text(
         json.dumps(
             {
@@ -855,14 +860,15 @@ def test_load_state_keeps_current_summary_but_projects_one_history_row(frame, mo
         ),
         encoding="utf-8",
     )
-    monkeypatch.setattr(
-        frame.chat_store,
-        "list_chat_summaries",
-        lambda: [
+
+    def list_summaries(*, mc_owned_only):
+        assert mc_owned_only
+        return [
             {"id": " chat-current ", "title": "summary current", "updated_at": 2.0},
             {"id": "chat-old", "title": "old", "updated_at": 1.0},
-        ],
-    )
+        ]
+
+    monkeypatch.setattr(frame.chat_store, "list_chat_summaries", list_summaries)
     monkeypatch.setattr(frame.chat_store, "load_turns", lambda chat_id: [])
 
     frame._load_state()
@@ -1675,6 +1681,8 @@ def test_on_close_marks_archived_chat_pending_turns_before_save(frame, wait_for_
         }
     ]
     frame.history_ids = ["chat-old"]
+    frame._mark_chat_metadata_dirty(frame.archived_chats[0])
+    frame._mark_chat_turns_dirty("chat-old")
 
     database = frame.chat_store.db_path
     frame.Close()

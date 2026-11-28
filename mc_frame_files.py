@@ -4,7 +4,7 @@ import base64
 import re
 import uuid
 import wx
-from file_transfer import FileDirection, FileTransferStatus, extract_windows_file_paths
+from file_transfer import FileDeleteResult, FileDirection, FileTransferStatus, extract_windows_file_paths
 from pathlib import Path
 from remote_nats_protocol import build_file_command_event
 from urllib.parse import quote
@@ -90,25 +90,47 @@ class FileManagerMixin:
         return True
 
     def _prepare_file_offer(self, record, chat_id, selection) -> None:
+        message = ""
         try:
             offer = self._file_offer_for_record(record, chat_id=chat_id)
-            download_url = str(offer.get("body", {}).get("download_url") or "").strip()
-            if not download_url:
-                message = str(offer.get("body", {}).get("error") or "文件下载地址不可用").strip()
-                failed = self.file_library.update_record_status(
-                    record.id, FileTransferStatus.FAILED, error_message=message)
-                if failed is None or failed.status != FileTransferStatus.FAILED:
-                    return
-            else:
-                waiting = self.file_library.update_record_status(record.id, FileTransferStatus.WAITING_CONFIRMATION,
-                                                                 transferred_bytes=0, speed_bytes_per_second=0)
-                if waiting is None or waiting.status != FileTransferStatus.WAITING_CONFIRMATION:
-                    return
-                self._last_file_offer_event = offer
-                self._broadcast_remote_event(offer)
-                message = f"已创建文件发送请求：{record.name}"
+            body = offer.get("body", {})
+            if not str(body.get("download_url") or "").strip():
+                message = str(body.get("error") or "").strip() or "文件下载地址不可用"
         except Exception as exc:
             message = f"发送到手机失败：{exc}"
+        if message:
+            failed = self.file_library.update_record_status(record.id, FileTransferStatus.FAILED, error_message=message)
+            if failed is None or failed.status != FileTransferStatus.FAILED:
+                return
+        else:
+            with self.file_library.claim_offer_publication(record) as claimed:
+                if not claimed:
+                    current = self.file_library.get_record(record.id)
+                    if (current is None or current.access_token != record.access_token
+                            or current.stored_path != record.stored_path or current.stored_path.is_file()):
+                        return
+                    message = f"发送到手机失败：文件不存在：{record.name}"
+                    failed = self.file_library.update_record_status(
+                        record.id, FileTransferStatus.FAILED, error_message=message)
+                    if failed is None or failed.status != FileTransferStatus.FAILED:
+                        return
+                else:
+                    waiting = self.file_library.update_record_status(
+                        record.id, FileTransferStatus.WAITING_CONFIRMATION,
+                        transferred_bytes=0, speed_bytes_per_second=0, error_message="")
+                    if waiting is None or waiting.status != FileTransferStatus.WAITING_CONFIRMATION:
+                        return
+                    try:
+                        if self._broadcast_remote_event(offer, retry_on_failure=False) is False:
+                            raise RuntimeError("远程连接不可用")
+                    except Exception as exc:
+                        message = f"发送到手机失败：{exc}"
+                        self.file_library.update_record_status(
+                            record.id, FileTransferStatus.FAILED, error_message=message,
+                            allowed_from={FileTransferStatus.WAITING_CONFIRMATION})
+                    else:
+                        self._last_file_offer_event = offer
+                        message = f"已创建文件发送请求：{record.name}"
         self._call_after_if_alive(self._finish_file_offer, record, selection, message)
 
     def _finish_file_offer(self, record, selection, message) -> None:
@@ -421,9 +443,13 @@ class FileManagerMixin:
                 "local_path": str(record.stored_path),
             }
         if command_type == "file_delete":
-            deleted = self.file_library.delete_record(file_id)
+            result = self.file_library.delete_record_result(file_id)
+            if result == FileDeleteResult.PUBLISHING:
+                return 409, {"accepted": False, "file_id": file_id,
+                             "error": "file_offer_publication_in_progress", "retryable": True}
+            deleted = result == FileDeleteResult.DELETED
             self._refresh_file_manager_if_visible()
-            return (200 if deleted else 404), {"accepted": bool(deleted), "file_id": file_id}
+            return (200 if deleted else 404), {"accepted": deleted, "file_id": file_id}
         if command_type == "file_accept":
             record = self.file_library.update_record_status(file_id, FileTransferStatus.ACCEPTED)
             self._refresh_file_manager_if_visible(selected_id=file_id)

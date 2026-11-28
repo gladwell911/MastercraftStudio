@@ -24,6 +24,12 @@ State and history detail snapshots can carry `session_usage` with `stamp`, `revi
 
 A negotiated V2 peer advertises chat-attachments-v1 when the managed HTTP receiver is available. RC requests each upload with file_upload_request and confirms it with file_complete for the same chat and send ID. It then submits one message with attachment_file_ids and client_send_id. MC derives source authority from the negotiated RPC and validates the references against source, chat and clear revision. PUT publishes complete bytes atomically. SQLite binds the receipt to the original payload and owner so acknowledgement loss can be retried. A send whose acceptance could not be confirmed after an MC exit stays pending. RC retains the option to save the draft locally.
 
+For a desktop file offer, channel preparation may run in the background. The desktop library protects the file during local publication submission. A remote `file_delete` during that interval returns 409 with `file_offer_publication_in_progress` and `retryable: true`. Local submission does not confirm broker delivery.
+
+## Chat collection pagination
+
+Chat collection cursors bind the current chat excluded from the first page's SQLite rows. Continuations reuse that exclusion if the desktop changes chats. Cursors that lack it receive the 409 `REFRESH_COLLECTION` recovery response and require a fresh first page.
+
 ## Recovery and migration
 
 Capable peers negotiate `notification-feed-v1` and the database UUID `notification_feed_id`. Baselines and recovery checkpoints are scoped to pair/feed/domain/connection scope. A changed database UUID establishes a new authority baseline without clearing canonical posted/terminal/read deduplication. Broker incarnation changes only paging; a lower sequence on the same feed never proves replacement. A restored backup with the same UUID cannot be identified automatically. Previously terminal events do not become new notifications after upgrade. See [the current deployment](handoff.md) for installed evidence and remaining acceptance.

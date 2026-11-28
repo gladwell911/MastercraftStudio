@@ -1,6 +1,21 @@
 # 当前交接
 
-更新日期 2026-11-28。日常源码工作树为 `D:/code/sj/mc`，主分支 `main` 跟踪 `origin/main`。本机日常进程的可执行文件为 `D:/code/cx/mc/mc.exe`。三家 CLI 共享会话及本轮修补已合入本地主分支。日常安装沿用现有版本。
+更新日期 2026-11-29。日常源码工作树为 `D:/code/sj/mc`，主分支 `main` 跟踪 `origin/main`。本机日常进程的可执行文件为 `D:/code/cx/mc/mc.exe`。三家 CLI 共享会话及跨端复审修补在主分支源码。日常安装沿用现有版本。
+
+## 2026-11-29 跨端复审修补
+
+MC 历史续页沿用首页排除的当前聊天 ID，翻页间切换桌面聊天时各项只出现一次。旧续页游标通过既有 409 响应要求重载列表。桌面后台发送文件时，删除已完成的文件不会创建邀约。发布提交期间远程删除返回可重试冲突，外部移除文件或传输拒绝提交时桌面报告失败。文件发布的本机受理结果与服务端投递分别核对。见 [远程协议](remote-slim-protocol.md)。
+
+复审覆盖 MC 自 `0b4813c` 与 RC 自 `b6e1bfd` 的改动。MC 最终定向 157 项通过，包含文件发送、历史持久化与分页、AGY 就绪前输入与防误发、通知相关场景。扩展套件 208 项通过，15 项在修补前基线 `e8349e6` 同样失败，其中 9 项历史和 6 项通知合同。两仓配对验证见 [RC 测试说明](../../rc/docs/current/testing.md#2026-11-29-跨端复审修补)。
+
+收尾在 MC 仓库独立复跑文件、AGY 和续页 64 项，全部通过。
+
+```powershell
+$env:PYTHONUTF8='1'
+.\.venv\Scripts\python.exe -m pytest -q -p no:faulthandler tests/test_file_manager_ui_unit.py tests/test_agy_workspace.py tests/test_history_ui_automation.py::test_remote_history_collection_keeps_first_page_owner_during_selection_change
+```
+
+下一步用配套候选在实体设备验证争渡、TalkBack、锁屏通知及点击后的已读，并用正式 NATS 验证通知与文件实际送达。RC 离屏回焦和既有异步文件送达边界仍待现场证据。
 
 ## 2026-11-28 纯终端会话通知积压
 

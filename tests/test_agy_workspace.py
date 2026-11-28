@@ -1,10 +1,87 @@
 import json
 import sys
 import time
+from threading import Event
 
 import wx
 
 from remote_nats import RemoteNatsTransport
+
+
+def test_desktop_agy_new_chat_holds_send_and_keeps_display_and_native_titles(
+        frame, tmp_path, monkeypatch, wait_for_wx):
+    class AgyClient:
+        session_id = "native-new"
+        options = []
+
+        def native_storage(self):
+            return "fixture-storage"
+
+        def native_owner(self, pair):
+            return f"{pair}-fixture-owner"
+
+        def native_account(self):
+            return "fixture-account"
+
+        def close(self):
+            pass
+
+    preparing, release = Event(), Event()
+    client = AgyClient()
+
+    def open_client(_cwd):
+        preparing.set()
+        assert release.wait(5)
+        return client
+
+    def click(button):
+        event = wx.CommandEvent(wx.EVT_BUTTON.typeId, button.GetId())
+        event.SetEventObject(button)
+        assert button.ProcessEvent(event)
+
+    frame.Show()
+    assert frame._on_new_chat_clicked(None, title="旧桌面聊天", title_manual=True)
+    old_owner = frame.active_chat_id
+    monkeypatch.setattr(frame, "_workspace_dir_for_codex", lambda: str(tmp_path))
+    monkeypatch.setattr(frame, "_open_agy_client", open_client)
+    submissions = []
+    monkeypatch.setattr(frame, "_submit_question", lambda *args, **kwargs: submissions.append((args, kwargs)))
+    frame.tool_combo.SetSelection(frame.tool_combo.setting_ids.index("agy"))
+    frame._tool_route = "agy/main"
+    frame.new_chat_button.SetFocus()
+
+    try:
+        click(frame.new_chat_button)
+        wait_for_wx(preparing.is_set, "AGY workspace preparation")
+        assert frame.input_edit.HasFocus()
+        assert frame.active_chat_id == old_owner
+        draft = "在新聊天准备时输入的草稿"
+        frame.input_edit.SetValue(draft)
+        click(frame.send_button)
+        assert frame.input_edit.GetValue() == draft
+        assert frame.input_edit.HasFocus()
+        assert "请稍候发送" in frame.GetStatusBar().GetStatusText()
+        assert submissions == []
+        assert frame.chat_store.load_turns(old_owner) == []
+
+        release.set()
+        wait_for_wx(lambda: not frame._agy_new_chat_pending, "AGY chat creation")
+        owner = frame.active_chat_id
+        assert owner != old_owner
+        assert frame.input_edit.GetValue() == draft
+        assert frame.input_edit.HasFocus()
+        client.on_session_info(client.session_id, {"title": "AGY 原生项目标题"})
+        wait_for_wx(lambda: frame.chat_store.load_chat_summary(owner).get("native_title") == "AGY 原生项目标题",
+                    "persisted AGY native title")
+        saved = frame.chat_store.load_chat(owner)
+        assert saved["title"] == "新聊天"
+        assert saved["title_source"] == "default"
+        assert saved["native_title"] == "AGY 原生项目标题"
+        assert frame.chat_store.load_chat(old_owner)["title"] == "旧桌面聊天"
+        assert frame.chat_store.load_turns(old_owner) == []
+    finally:
+        release.set()
+        frame._close_agy_clients()
 
 
 def test_agy_remote_create_requires_host_directory_and_preserves_workspace(frame, tmp_path, monkeypatch):

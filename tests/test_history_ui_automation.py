@@ -25,8 +25,10 @@ def _send_listbox_key(window, key_code):
     }
     scan = scan_codes.get(key_code, 0)
     virtual_key = virtual_keys.get(key_code, int(key_code))
-    down_lparam = 1 | (scan << 16)
-    up_lparam = 1 | (scan << 16) | (1 << 30) | (1 << 31)
+    # The dedicated navigation keys use the same scan codes as the keypad.
+    extended = (1 << 24) if key_code in scan_codes and key_code != main.wx.WXK_SPACE else 0
+    down_lparam = 1 | (scan << 16) | extended
+    up_lparam = down_lparam | (1 << 30) | (1 << 31)
     hwnd = int(window.GetHandle())
     user32.SendMessageW(hwnd, wm_keydown, virtual_key, down_lparam)
     user32.SendMessageW(hwnd, wm_keyup, virtual_key, up_lparam)
@@ -149,7 +151,7 @@ def test_native_first_accepted_send_renames_only_its_immediate_empty_row(frame, 
     monkeypatch.setattr(frame, "_refresh_openclaw_sync_lifecycle", lambda *args, **kwargs: None)
 
     class _ImmediateThread:
-        def __init__(self, target=None, args=(), kwargs=None, daemon=None):
+        def __init__(self, target=None, name=None, args=(), kwargs=None, daemon=None):
             self.target, self.args, self.kwargs = target, args, kwargs or {}
 
         def start(self):
@@ -791,6 +793,41 @@ def test_mc_history_excludes_old_and_new_terminal_sessions(frame, wx_app, monkey
     assert store.load_chat_summary(imported_id)["pinned"]
 
 
+def test_remote_history_collection_keeps_first_page_owner_during_selection_change(frame, monkeypatch):
+    from chat_store import ChatStore
+
+    monkeypatch.setattr(frame, "_run_remote_ui_route", lambda callback: callback())
+    monkeypatch.setattr(frame, "_request_native_history_refresh", lambda: None)
+    for index, owner in enumerate(("chat-d", "chat-c", "chat-b", "chat-a"), start=1):
+        frame.chat_store.upsert_chat({"id": owner, "title": owner, "updated_at": index})
+
+    def select(owner):
+        frame.active_chat_id = frame.current_chat_id = owner
+        frame._current_chat_state = frame.chat_store.load_chat_summary(owner)
+
+    select("chat-a")
+    payload = {"collection_page": True, "limit": 2}
+    status, first = frame._remote_api_history_collection_worker(payload)
+    assert status == 200
+    assert first["has_more"]
+    assert [chat["chat_id"] for chat in first["chats"]] == ["chat-a", "chat-b"]
+
+    select("chat-c")
+    status, final = frame._remote_api_history_collection_worker({**payload, "cursor": first["next_cursor"]})
+    assert status == 200
+    assert final["collection_revision"] == first["collection_revision"]
+    assert [chat["chat_id"] for chat in final["chats"]] == ["chat-c", "chat-d"]
+    assert not final["has_more"]
+
+    secret = str(frame.remote_control_token or "collection")
+    fields = ChatStore._decode_execution_cursor(first["next_cursor"], secret)
+    del fields["excluded_owner"]
+    legacy = ChatStore._execution_cursor_token(fields, secret)
+    status, response = frame._remote_api_history_collection_worker({**payload, "cursor": legacy})
+    assert status == 409
+    assert response["recovery"] == "REFRESH_COLLECTION"
+
+
 def test_delayed_state_save_only_upserts_changed_owners(frame, wx_app, monkeypatch, wait_for_wx_main_loop):
     store = frame.chat_store
     with store._connect() as conn:
@@ -816,9 +853,13 @@ def test_delayed_state_save_only_upserts_changed_owners(frame, wx_app, monkeypat
     callbacks = []
     key_enqueued_at = []
     key_delay = []
-    frame.history_list.Bind(main.wx.EVT_KEY_DOWN,
-        lambda event: (callbacks.append("keyboard"), key_delay.append(time.perf_counter() - key_enqueued_at[0]),
-                       event.Skip()))
+    def on_key(event):
+        if event.GetKeyCode() == main.wx.WXK_DOWN and key_enqueued_at:
+            callbacks.append("keyboard")
+            key_delay.append(time.perf_counter() - key_enqueued_at[0])
+        event.Skip()
+
+    frame.history_list.Bind(main.wx.EVT_KEY_DOWN, on_key)
     for owner in changed:
         row = frame._find_archived_chat(owner)
         row["title"] = f"updated {owner}"
@@ -826,6 +867,7 @@ def test_delayed_state_save_only_upserts_changed_owners(frame, wx_app, monkeypat
     save = frame._save_state
     def observe_save(*args, **kwargs):
         key_enqueued_at.append(time.perf_counter())
+        main.wx.CallAfter(_send_listbox_key, frame.history_list, main.wx.WXK_UP)
         main.wx.CallAfter(_send_listbox_key, frame.history_list, main.wx.WXK_DOWN)
         result = save(*args, **kwargs)
         callbacks.append("saved")
@@ -886,8 +928,12 @@ def test_delayed_state_save_retries_sqlite_busy_after_servicing_keyboard(
     frame.Show()
     frame._refresh_history()
     keyboard = []
-    frame.history_list.Bind(main.wx.EVT_KEY_DOWN,
-        lambda event: (keyboard.append(time.perf_counter()), event.Skip()))
+    def on_key(event):
+        if event.GetKeyCode() == main.wx.WXK_DOWN:
+            keyboard.append(time.perf_counter())
+        event.Skip()
+
+    frame.history_list.Bind(main.wx.EVT_KEY_DOWN, on_key)
     if codex:
         frame._codex_background_flush_dirty = True
         flush = frame._flush_codex_background_updates
@@ -926,7 +972,12 @@ def test_answer_read_sqlite_writer_lock_leaves_wx_keyboard_available(frame, wx_a
     wx_app.Yield()
     focus_before = _focused_control()
     keyboard = []
-    frame.history_list.Bind(main.wx.EVT_KEY_DOWN, lambda event: (keyboard.append(event.GetKeyCode()), event.Skip()))
+    def on_key(event):
+        if event.GetKeyCode() == main.wx.WXK_DOWN:
+            keyboard.append(event.GetKeyCode())
+        event.Skip()
+
+    frame.history_list.Bind(main.wx.EVT_KEY_DOWN, on_key)
     database = sqlite3.connect(frame.chat_store.db_path)
     try:
         database.execute("BEGIN IMMEDIATE")

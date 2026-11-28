@@ -141,7 +141,7 @@ def test_send_selected_file_to_phone_publishes_file_offer(frame, tmp_path, monke
     source.write_text("payload", encoding="utf-8")
     record = frame.file_library.add_local_file(source)
     published = []
-    monkeypatch.setattr(frame, "_broadcast_remote_event", lambda payload: published.append(payload))
+    monkeypatch.setattr(frame, "_broadcast_remote_event", lambda payload, **_kwargs: published.append(payload))
 
     frame._show_file_manager()
     frame.file_manager_list.SetSelection(frame.file_manager_ids.index(record.id))
@@ -168,7 +168,7 @@ def test_send_selected_file_to_phone_repairs_public_file_route(frame, tmp_path, 
         "_ensure_cloudflared_tunnel",
         lambda port: calls.append(("tunnel", port)) or (True, "managed", "verified"),
     )
-    monkeypatch.setattr(frame, "_broadcast_remote_event", lambda _payload: None)
+    monkeypatch.setattr(frame, "_broadcast_remote_event", lambda _payload, **_kwargs: None)
 
     frame._show_file_manager()
     frame.file_manager_list.SetSelection(frame.file_manager_ids.index(record.id))
@@ -188,7 +188,7 @@ def test_send_selected_file_to_phone_preserves_immediate_acceptance(frame, tmp_p
     frame.file_manager_list.SetSelection(frame.file_manager_ids.index(record.id))
 
     observed = []
-    def accept_at_publication(_offer):
+    def accept_at_publication(_offer, **_kwargs):
         observed.append(frame.file_library.get_record(record.id).status)
         frame.file_library.update_record_status(record.id, FileTransferStatus.ACCEPTED)
 
@@ -284,7 +284,7 @@ def test_file_offer_route_wait_keeps_selection_and_original_chat(
         return prepare(path, deadline=deadline)
     monkeypatch.setattr(frame.file_library, "prepare_local_file", wait_for_copy)
     published = []
-    monkeypatch.setattr(frame, "_broadcast_remote_event", published.append)
+    monkeypatch.setattr(frame, "_broadcast_remote_event", lambda payload, **_kwargs: published.append(payload))
     frame.active_chat_id = "initial-chat"
     frame._show_file_manager()
     frame.file_manager_list.SetSelection(frame.file_manager_ids.index(first.id))
@@ -312,6 +312,124 @@ def test_file_offer_route_wait_keeps_selection_and_original_chat(
                 "published file offer")
     assert published[0]["chat_id"] == "initial-chat"
     assert frame.file_manager_list_model.selected_id() == second.id
+
+
+@pytest.mark.parametrize("external_removal", [False, True])
+def test_file_deleted_during_route_preparation_is_never_offered(
+        frame, tmp_path, monkeypatch, wait_for_wx, wx_app, external_removal):
+    from threading import Event
+
+    monkeypatch.setattr(frame.file_library, "storage_dir", tmp_path / "storage")
+    source = tmp_path / "removed-before-offer.txt"
+    source.write_text("payload", encoding="utf-8")
+    record = frame.file_library.add_local_file(source)
+    preparing, release = Event(), Event()
+
+    def prepare():
+        preparing.set()
+        return release.wait(5)
+
+    published = []
+    monkeypatch.setattr(frame, "_ensure_public_file_route_ready", prepare)
+    monkeypatch.setattr(frame, "_broadcast_remote_event", lambda offer, **_kwargs: published.append(offer))
+    monkeypatch.setattr(frame, "_confirm", lambda _message: True)
+    frame._show_file_manager()
+    frame.file_manager_list.SetSelection(frame.file_manager_ids.index(record.id))
+    try:
+        assert frame._send_selected_file_to_phone()
+        wait_for_wx(preparing.is_set, "file route preparation")
+        if external_removal:
+            record.stored_path.unlink()
+        else:
+            assert frame._delete_selected_file_manager_record()
+        assert not record.stored_path.exists()
+    finally:
+        release.set()
+    frame._desktop_file_executor.submit(lambda: None).result(timeout=5)
+    assert published == []
+    current = frame.file_library.get_record(record.id)
+    if external_removal:
+        assert current.status == FileTransferStatus.FAILED
+        assert "文件不存在" in current.error_message
+        wait_for_wx(lambda: current.error_message in frame.GetStatusBar().GetStatusText(), "missing file status")
+    else:
+        assert current is None
+        wx_app.Yield()
+        assert frame.GetStatusBar().GetStatusText() == "已删除文件"
+
+
+def test_file_offer_with_no_remote_transport_is_retryable(frame, tmp_path, monkeypatch, wait_for_wx):
+    monkeypatch.setattr(frame.file_library, "storage_dir", tmp_path / "storage")
+    source = tmp_path / "offline-offer.txt"
+    source.write_text("payload", encoding="utf-8")
+    record = frame.file_library.add_local_file(source)
+    monkeypatch.setattr(frame, "_remote_nats_transport", None, raising=False)
+    monkeypatch.setattr(frame, "_ensure_public_file_route_ready", lambda: True)
+    frame._show_file_manager()
+    frame.file_manager_list.SetSelection(frame.file_manager_ids.index(record.id))
+
+    assert frame._send_selected_file_to_phone()
+    wait_for_wx(lambda: "远程连接不可用" in frame.GetStatusBar().GetStatusText(), "offline offer failure")
+    failed = frame.file_library.get_record(record.id)
+    assert failed.status == FileTransferStatus.FAILED
+    assert failed.stored_path.is_file()
+
+
+@pytest.mark.parametrize("commit_fails", [False, True])
+def test_file_offer_commit_protects_record_and_releases_it(frame, tmp_path, monkeypatch, wait_for_wx, commit_fails):
+    from threading import Event
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(frame.file_library, "storage_dir", tmp_path / "storage")
+    source = tmp_path / "committing-offer.txt"
+    source.write_text("payload", encoding="utf-8")
+    record = frame.file_library.add_local_file(source)
+    committing, release = Event(), Event()
+    committed = []
+    real_commit = frame.chat_store.commit_durable_fact
+
+    def commit(**kwargs):
+        committing.set()
+        if not release.wait(5) or commit_fails:
+            raise OSError("commit unavailable")
+        result = real_commit(**kwargs)
+        committed.append(kwargs["envelope"]["body"]["file_id"])
+        return result
+
+    monkeypatch.setattr(frame, "_remote_nats_transport", SimpleNamespace(
+        protocol_version=2, subjects=SimpleNamespace(pair_id="default")), raising=False)
+    monkeypatch.setattr(frame, "_ensure_public_file_route_ready", lambda: True)
+    monkeypatch.setattr(frame.chat_store, "commit_durable_fact", commit)
+    monkeypatch.setattr(frame, "_confirm", lambda _message: True)
+    frame.active_chat_id = "file-offer-chat"
+    frame._show_file_manager()
+    frame.file_manager_list.SetSelection(frame.file_manager_ids.index(record.id))
+    delete_command = {"type": "file_delete", "body": {"file_id": record.id}}
+    try:
+        assert frame._send_selected_file_to_phone()
+        wait_for_wx(committing.is_set, "file offer commit")
+        assert not frame._delete_selected_file_manager_record()
+        status, body = frame._remote_api_file_command_ui(delete_command)
+        assert status == 409
+        assert body == {"accepted": False, "file_id": record.id,
+                        "error": "file_offer_publication_in_progress", "retryable": True}
+        assert record.stored_path.is_file()
+    finally:
+        release.set()
+    frame._desktop_file_executor.submit(lambda: None).result(timeout=5)
+    expected = FileTransferStatus.FAILED if commit_fails else FileTransferStatus.WAITING_CONFIRMATION
+    assert frame.file_library.get_record(record.id).status == expected
+    assert committed == ([] if commit_fails else [record.id])
+    assert not getattr(frame, "_pending_v2_remote_facts", None)
+    if commit_fails:
+        commit_fails = False
+        assert frame._send_selected_file_to_phone()
+        frame._desktop_file_executor.submit(lambda: None).result(timeout=5)
+        assert committed == [record.id]
+        assert frame.file_library.get_record(record.id).status == FileTransferStatus.WAITING_CONFIRMATION
+    assert frame._remote_api_file_command_ui(delete_command) == (200, {"accepted": True, "file_id": record.id})
+    assert frame._remote_api_file_command_ui(delete_command) == (404, {"accepted": False, "file_id": record.id})
+    assert not record.stored_path.exists()
 
 
 def test_file_dialog_returns_before_copy_finishes(frame, tmp_path, monkeypatch, wait_for_wx):
