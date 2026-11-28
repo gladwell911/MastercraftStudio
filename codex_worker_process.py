@@ -634,6 +634,8 @@ class CodexWorkerRuntime:
             should_steer = (bool(payload.get("should_steer")) and bool(thread_id)
                             and bool(str(payload.get("turn_id") or "").strip())
                             and hasattr(client, "steer_turn_items"))
+            if shared is None and not should_steer and isinstance(client, CodexAppServerClient):
+                client.set_next_launch_model(settings.get("model") or "", settings.get("effort"))
             if exact_resume:
                 if not thread_id:
                     raise RuntimeError("缺少要继续的原生 Codex 线程。")

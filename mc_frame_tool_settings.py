@@ -277,9 +277,12 @@ class ChatToolSettingsMixin:
             return {}, allow_fallback
         if tool == "codex":
             config = codex_cli_config_for_model(route)
-            selected.setdefault("model", config.get("model"))
-            selected.setdefault("effort", config.get("model_reasoning_effort"))
-            selected.setdefault("speed", self._codex_service_tier_for_chat(chat) or "standard")
+            legacy = {"model": config.get("model"), "effort": config.get("model_reasoning_effort"),
+                      "speed": self._codex_service_tier_for_chat(chat) or "standard"}
+            inherited = {key: value for key, value in legacy.items() if key not in selected}
+            selected.update(inherited)
+            if last_turn:
+                selected["_inherited_codex_settings"] = tuple(inherited)
         elif tool == "agy":
             selected = {**self._agy_prior_tool_settings(chat), **selected}
         elif tool == "kimi" and route != "kimi/main":
@@ -339,10 +342,14 @@ class ChatToolSettingsMixin:
     def _restore_tool_setting_choices(self, selected):
         self._refresh_tool_setting_choices(selected)
         visible = self._pending_tool_settings()
+        inherited = {key: selected[key] for key in selected.get("_inherited_codex_settings", ())}
         self._unavailable_tool_settings = {
             key for key in ("model", "effort", "mode", "speed", "permission")
-            if selected.get(key) and selected[key] != visible.get(key)
+            if key not in inherited and selected.get(key) and selected[key] != visible.get(key)
         }
+        if not self._unavailable_tool_settings:
+            if notice := tool_settings_fallback_notice(visible["tool"], inherited, visible):
+                self.SetStatusText(notice)
         if "model" in self._unavailable_tool_settings:
             choices = self._tool_settings_options(visible["tool"])["models"]
             self._set_tool_choices(self.model_combo, [("", "请选择模型"), *(row for row in choices if row[0])], "")

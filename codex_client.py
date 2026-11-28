@@ -151,7 +151,9 @@ def resolve_codex_launch_command() -> list[str]:
     raise FileNotFoundError("Codex CLI was not found. Install `codex` or set CODEX_BIN.")
 
 
-def build_codex_app_server_command(cwd: str | None = None, codex_model: str = DEFAULT_CODEX_MODEL) -> list[str]:
+def build_codex_app_server_command(
+    cwd: str | None = None, codex_model: str = DEFAULT_CODEX_MODEL, *, model_config: dict[str, str] | None = None,
+) -> list[str]:
     command = [
         *resolve_codex_launch_command(),
         "app-server",
@@ -159,9 +161,12 @@ def build_codex_app_server_command(cwd: str | None = None, codex_model: str = DE
         "stdio://",
         "--analytics-default-enabled",
     ]
-    for key, value in codex_cli_config_for_model(codex_model).items():
-        command.extend(["-c", f'{key}="{value}"'])
-    for feature_name in codex_disabled_features_for_model(codex_model):
+    legacy_config = codex_cli_config_for_model(codex_model)
+    config = legacy_config if model_config is None else model_config
+    for key, value in config.items():
+        command.extend(["-c", f"{key}={json.dumps(value, ensure_ascii=False)}"])
+    features = codex_disabled_features_for_model(codex_model) if config.get("model") == legacy_config.get("model") else ()
+    for feature_name in features:
         command.extend(["--disable", feature_name])
     return command
 
@@ -674,6 +679,7 @@ class CodexAppServerClient:
         self._closed = False
         self._codex_home_dir = native_home
         self.use_native_config = use_native_config
+        self._launch_model_config: dict[str, str] | None = None
         self._unload_idle_threads = unload_idle_threads
         self._owns_codex_home_dir = False
         self._global_plugin_settings: dict | None = None
@@ -1056,9 +1062,23 @@ class CodexAppServerClient:
         self._initialized = False
         self._initialize()
 
+    def set_next_launch_model(self, model: str, effort: str | None) -> None:
+        # Per-turn overrides apply to a running server. Update future launches
+        # without changing this client's canonical route or native home.
+        legacy_config = codex_cli_config_for_model(self.codex_model)
+        self._launch_model_config = None
+        if legacy_config and model:
+            config = {"model": model}
+            if effort:
+                config["model_reasoning_effort"] = effort
+            if config != legacy_config:
+                self._launch_model_config = config
+
     def _app_server_command(self) -> list[str]:
         if self.use_native_config:
             return [*resolve_codex_launch_command(), "app-server", "--listen", "stdio://"]
+        if self._launch_model_config is not None:
+            return build_codex_app_server_command(codex_model=self.codex_model, model_config=self._launch_model_config)
         return build_codex_app_server_command(codex_model=self.codex_model)
 
     def _build_launch_env(self) -> dict[str, str]:

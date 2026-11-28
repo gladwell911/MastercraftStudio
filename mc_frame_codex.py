@@ -15,6 +15,7 @@ from codex_client import (
     DEFAULT_CODEX_MODEL,
     DEFAULT_CODEX_SANDBOX,
     codex_approval_parameters,
+    codex_cli_config_for_model,
     codex_service_tier_label,
     is_codex_model,
     normalize_codex_approval_mode,
@@ -878,9 +879,16 @@ class CodexSessionsMixin:
         if previous is None:
             return
         before = previous.get("tool_settings") or {}
+        legacy = codex_cli_config_for_model(previous.get("model", ""))
+        if before.get("model"):
+            model_changed = any(settings.get(key) != before.get(key) for key in ("model", "effort"))
+        else:
+            model_changed = bool(settings.get("explicit")) or (
+                bool(legacy) and (settings["model"] != legacy["model"]
+                                  or settings.get("effort") != (before.get("effort") or legacy["model_reasoning_effort"]))
+            )
         changed = (
-            (any(settings.get(key) != before.get(key) for key in ("model", "effort"))
-             if before.get("model") else settings.get("explicit", False))
+            model_changed
             or (settings.get("mode") or "default") != (before.get("mode") or "default")
             or (settings.get("speed") or "standard") != (
                 before.get("speed") or normalize_codex_service_tier(previous.get("codex_service_tier")) or "standard"

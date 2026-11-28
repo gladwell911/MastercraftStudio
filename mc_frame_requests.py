@@ -8,7 +8,7 @@ from agy_acp import AGY_MODEL_ID, AgyError
 from chat_client import is_openrouter_claude_model, read_openrouter_claude_attachments
 from chat_store import ChatStore
 from claudecode_client import DEFAULT_CLAUDECODE_MODEL, is_claudecode_model
-from codex_client import is_codex_model, normalize_codex_service_tier
+from codex_client import codex_cli_config_for_model, is_codex_model, normalize_codex_service_tier
 from kimi_server_client import is_kimi_model
 from mc_frame_presentation import _finite_timestamp
 from mc_frame_settings import DEFAULT_MODEL_ID, MODEL_IDS, REQUESTING_TEXT, STARTUP_DEFAULT_MODEL_ID
@@ -1071,13 +1071,20 @@ class ChatRequestsMixin:
         tool = tool_for_route(route)
         if tool not in TOOL_SETTING_FIELDS or tool_for_route((chat or {}).get("model")) != tool:
             return None, ""
-        pending, _ = self._chat_tool_settings_selection(chat, tool, route, turns, include_legacy_only=False)
+        include_legacy_only = (
+            tool == "codex" and bool(self._codex_settings_catalog) and bool(codex_cli_config_for_model(route))
+        )
+        pending, _ = self._chat_tool_settings_selection(
+            chat, tool, route, turns, include_legacy_only=include_legacy_only,
+        )
         if not pending:
             return None, ""
         options, error = self._remote_tool_settings_catalog(chat, tool)
         if options is None:
             raise ToolSettingsUnavailable(error or "正在读取工具目录，请稍后重试")
         effective = effective_tool_settings(tool, options, pending)
+        if include_legacy_only and not effective["model"]:
+            raise ToolSettingsUnavailable("Codex 没有可用的默认模型，请选择模型或检查 Codex 配置。")
         return effective, tool_settings_fallback_notice(tool, pending, effective)
 
     def _publish_tool_settings_fallback(self, chat_id, message):
