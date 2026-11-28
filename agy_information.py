@@ -105,14 +105,18 @@ def agy_session_rows(chat: dict, turns: list[dict]) -> list[str]:
     return agy_session_usage_summary(chat, turns)[0]
 
 
+def agy_context_usage_row(context):
+    value = f"已用 {context[0] / context[1]:.1%}（{context[0]} / {context[1]} token）" if context is not None else "暂不可用"
+    return f"当前上下文：{value}"
+
+
 def agy_session_usage_summary(chat: dict, turns: list[dict]) -> tuple[list[str], int | None]:
     context, settled = _agy_session_measurements(chat, turns)
     current = next(reversed(settled))[0] if settled else None
     total, complete = _session_total(settled)
-    context_text = f"已用 {context[0] / context[1]:.1%}（{context[0]} / {context[1]} token）" if context is not None else "暂不可用"
     current_hit = _cache_hit_text(_usage_count(current, "cachedReadTokens"), _usage_count(current, "inputTokens"))
     return [
-        f"当前上下文：{context_text}",
+        agy_context_usage_row(context),
         f"会话累计 token：{_total_text(total, complete)}",
         f"当前缓存命中：{current_hit}",
         f"累计缓存命中：{_agy_total_cache_hit(settled)}",

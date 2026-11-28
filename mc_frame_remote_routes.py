@@ -91,7 +91,7 @@ class RemoteRoutesMixin:
             owner = self._chat_information_identity(chat, model)
         else:
             owner = self._information_cache_owner(chat, provider) if provider else ()
-        tokens = self._session_total_tokens(chat, model, revision=revision) if provider else None
+        tokens = self._session_total_tokens(chat, model) if provider else None
         key = (revision, provider, owner, tokens)
         records = getattr(self, "_remote_session_usage_records", None)
         if records is None:

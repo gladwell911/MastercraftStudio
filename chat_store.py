@@ -83,7 +83,7 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
                 "SELECT s.revision state_revision,o.operation_id,o.revision operation_revision,o.state "
                 "FROM v2_chat_state s LEFT JOIN clear_operations o ON o.operation_id=("
                 "SELECT operation_id FROM clear_operations WHERE chat_id=s.chat_id "
-                "ORDER BY revision DESC,created_at DESC LIMIT 1) WHERE s.chat_id=?", (owner,)
+                "ORDER BY revision DESC LIMIT 1) WHERE s.chat_id=?", (owner,)
             ).fetchone()
         state_revision = int(row["state_revision"]) if row else 0
         operation_revision = int(row["operation_revision"]) if row and row["operation_id"] else 0
@@ -1613,7 +1613,7 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
             ).fetchone()
         return dict(row) if row else {}
 
-    def load_latest_tool_settings(self, chat_id: str, tool: str) -> dict:
+    def load_latest_tool_settings(self, chat_id: str, tool: str) -> dict | None:
         with self._connect() as conn:
             row = conn.execute(
                 """SELECT json_extract(payload_json, '$.tool_settings') FROM turns
@@ -1623,7 +1623,7 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
                 ORDER BY turn_index DESC LIMIT 1""",
                 (self.normalize_chat_id(chat_id), tool),
             ).fetchone()
-        return self._json_dict(row[0]) if row else {}
+        return (self._json_dict(row[0]) or None) if row else None
 
     def _restore_answer_times(self, chat_id: str, turns: list[dict], start: int = 0) -> list[dict]:
         missing = [start + index for index, turn in enumerate(turns)

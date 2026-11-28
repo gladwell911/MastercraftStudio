@@ -6,7 +6,7 @@ import sqlite3
 import wx
 from agy_acp import AGY_MODEL_ID
 from agy_information import (
-    agy_quota_expired, agy_quota_rows, agy_session_usage_summary, agy_session_total_tokens,
+    agy_context_usage_row, agy_quota_expired, agy_quota_rows, agy_session_usage_summary,
     agy_usage_owner, read_agy_quota, read_agy_quota_account,
 )
 from chat_information import ChatInformationSubscriptions, format_quota_reset_time, quota_reset_passed
@@ -26,6 +26,8 @@ import mc_frame_bindings as bindings
 
 
 _USAGE_LOG = logging.getLogger(__name__)
+_AGY_INLINE_USAGE_TURNS = 64
+_AGY_EMPTY_USAGE_ROWS, _ = agy_session_usage_summary({}, [])
 
 
 class ChatInformationMixin:
@@ -84,56 +86,73 @@ class ChatInformationMixin:
         turns = chat.get("turns")
         return turns if isinstance(turns, list) else None
 
-    def _agy_archived_usage_scope(self, chat, store, revision=None):
-        if revision is None:
-            revision = store.get_clear_reconciliation_authority(chat["id"])["revision"]
-        return (tuple(agy_usage_owner(chat)), revision, chat.get("updated_at"), chat.get("turn_count"))
+    def _agy_usage_scope(self, chat, turns):
+        return (tuple(agy_usage_owner(chat)), chat.get("revision"), chat.get("updated_at"),
+                (id(turns), len(turns)) if turns is not None else chat.get("turn_count"))
 
-    def _agy_archived_usage_summary(self, chat, revision=None):
+    def _invalidate_agy_usage_summary(self, chat_id):
+        getattr(self, "_agy_usage_cache", {}).pop(chat_id, None)
+        getattr(self, "_agy_usage_pending", {}).pop(chat_id, None)
+
+    def _agy_usage_summary(self, chat):
         store = getattr(self, "chat_store", None)
         load = getattr(store, "load_agy_usage_turns", None)
         chat_id = str(chat.get("id") or "")
-        if not (getattr(self, "_chat_store_enabled", False) and callable(load)
-                and chat_id and chat.get("agy_session_id")):
+        if not chat_id or not chat.get("agy_session_id") or self._clear_pending_for(chat_id):
             return None
-        scope = self._agy_archived_usage_scope(chat, store, revision)
-        cache = getattr(self, "_agy_archived_usage_cache", None)
+        turns = self._agy_information_turns(chat)
+        if turns is None and not (getattr(self, "_chat_store_enabled", False) and callable(load)):
+            return None
+        scope = self._agy_usage_scope(chat, turns)
+        cache = getattr(self, "_agy_usage_cache", None)
         if cache is None:
-            cache = self._agy_archived_usage_cache = {}
+            cache = self._agy_usage_cache = {}
         cached = cache.get(chat_id)
         if cached is not None and cached[0] == scope:
             return cached[1]
-        pending = getattr(self, "_agy_archived_usage_pending", None)
-        if pending is None:
-            pending = self._agy_archived_usage_pending = {}
-        if pending.get(chat_id) == scope:
-            return None
-        pending[chat_id] = scope
-        usage_chat = dict(chat)
 
-        def apply(summary):
-            if pending.get(chat_id) != scope:
-                return
-            pending.pop(chat_id, None)
-            owner = self._chat_information_owner_for_id(chat_id)
-            if (summary is None or owner is None or owner[1] != AGY_MODEL_ID
-                    or self._agy_information_turns(owner[0]) is not None
-                    or self._agy_archived_usage_scope(owner[0], store) != scope):
-                return
+        def remember(summary):
             cache.pop(chat_id, None)
             if len(cache) >= 128:
                 cache.pop(next(iter(cache)))
             cache[chat_id] = (scope, summary)
+
+        if turns is not None and len(turns) <= _AGY_INLINE_USAGE_TURNS:
+            summary = agy_session_usage_summary(chat, turns)
+            remember(summary)
+            return summary
+
+        pending = getattr(self, "_agy_usage_pending", None)
+        if pending is None:
+            pending = self._agy_usage_pending = {}
+        current_read = pending.get(chat_id)
+        if current_read is not None and current_read[0] == scope:
+            return None
+        request = (scope, object())
+        pending[chat_id] = request
+        usage_chat = dict(chat)
+
+        def apply(summary):
+            if pending.get(chat_id) is not request:
+                return
+            pending.pop(chat_id, None)
+            owner = self._chat_information_owner_for_id(chat_id)
+            if (summary is None or owner is None or owner[1] != AGY_MODEL_ID
+                    or self._clear_pending_for(chat_id)
+                    or self._agy_usage_scope(owner[0], self._agy_information_turns(owner[0])) != scope):
+                return
+            remember(summary)
             self._refresh_chat_information(owner[0])
 
         def read():
             try:
-                summary = agy_session_usage_summary(usage_chat, load(chat_id))
+                history = tuple(turns) if turns is not None else load(chat_id)
+                summary = agy_session_usage_summary(usage_chat, history)
             except (OSError, sqlite3.Error):
                 summary = None
             self._call_after_if_alive(apply, summary)
 
-        bindings.app.threading.Thread(target=read, daemon=True, name="agy-archived-usage").start()
+        bindings.app.threading.Thread(target=read, daemon=True, name="agy-history-usage").start()
         return None
 
     def _chat_information_rows(self, chat: dict, model: str) -> list[str]:
@@ -144,9 +163,15 @@ class ChatInformationMixin:
             active = getattr(self, "_agy_quota_active", {}).get(pair)
             result = observed[1] if observed and observed[0] == active and (
                 not probing or agy_quota_expired(observed[1])) else None
+            summary = self._agy_usage_summary(chat)
+            rows = summary[0] if summary is not None else _AGY_EMPTY_USAGE_ROWS
+            run = self._agy_run_for_chat(chat)
             turns = self._agy_information_turns(chat)
-            summary = self._agy_archived_usage_summary(chat) if turns is None else None
-            rows, _ = summary or agy_session_usage_summary(chat, turns or [])
+            if run is not None and turns is not None and 0 <= run.turn_idx < len(turns):
+                current = turns[run.turn_idx]
+                if current.get("agy_usage_owner") == agy_usage_owner(chat) and current.get("agy_context_tokens"):
+                    # The owned running turn's context must not wait for a long-history summary.
+                    rows = [agy_context_usage_row(current["agy_context_tokens"]), *rows[1:]]
             return rows + agy_quota_rows(result)
         self._validate_information_cache_owner(chat, "codex" if is_codex_model(model) else "kimi")
         usage = context_usage_from_dict(chat.get("context_usage"))
@@ -1116,12 +1141,9 @@ class ChatInformationMixin:
             return format_context_usage_label(self._active_chat_context_usage())
         return format_session_total_tokens(self._session_total_tokens(*owner))
 
-    def _session_total_tokens(self, chat: dict, model: str, *, revision=None) -> int | None:
+    def _session_total_tokens(self, chat: dict, model: str) -> int | None:
         if model == AGY_MODEL_ID:
-            turns = self._agy_information_turns(chat)
-            if turns is not None:
-                return agy_session_total_tokens(chat, turns)
-            summary = self._agy_archived_usage_summary(chat, revision)
+            summary = self._agy_usage_summary(chat)
             return summary[1] if summary is not None else None
         provider = "codex" if is_codex_model(model) else "kimi"
         cached_owner = chat.get(f"{provider}_usage_cache_owner")

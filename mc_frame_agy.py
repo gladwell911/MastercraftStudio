@@ -18,7 +18,7 @@ from agy_acp import (
 from agy_execution import AgyExecution, interaction_questions, interaction_result
 from agy_information import agy_context_tokens, agy_usage_owner
 from mc_frame_settings import REQUESTING_TEXT
-from mc_frame_tool_settings import EFFORT_NAMES, TOOLS, tool_for_route
+from mc_frame_tool_settings import EFFORT_NAMES, TOOLS, tool_for_route, tool_settings_fallback_notice
 
 
 from native_history import AGY_CLEAR_BINDING_FIELDS, NativeSessionIdentity
@@ -597,7 +597,12 @@ class AgySessionsMixin:
                     except AgyError as exc:
                         self.SetStatusText(str(exc))
                     else:
-                        self.SetStatusText(f"已开始 AGY 聊天，项目目录：{cwd}")
+                        pending = self._saved_chat_tool_settings(self._current_chat_state, "agy") or {}
+                        notice = tool_settings_fallback_notice("agy", pending, self._pending_tool_settings())
+                        status = f"已开始 AGY 聊天，项目目录：{cwd}"
+                        self.SetStatusText(f"{status}。{notice}" if notice else status)
+                        if notice:
+                            self._speak_text_via_screen_reader(notice)
             finally:
                 if not committed:
                     client.close()
@@ -869,6 +874,7 @@ class AgySessionsMixin:
                         turn["agy_partial_answer_md"] = answer
                     current_chat["native_history_status"] = error
                     current_chat["native_unresolved_turn"] = {"index": turn_idx, "message": error}
+                self._invalidate_agy_usage_summary(chat_id)
                 self._invalidate_remote_state_cache()
                 self._on_done(turn_idx, answer, error, model, "", chat_id, result_unknown=result_unknown)
                 self._refresh_chat_information(current_chat)

@@ -267,7 +267,7 @@ class ChatToolSettingsMixin:
         pending = self._saved_chat_tool_settings(chat, tool)
         last_turn = None if pending else self._last_chat_tool_settings(chat, tool, turns)
         selected = pending or last_turn
-        if selected is not None:
+        if selected:
             return dict(selected), pending is not None
         defaults = self._tool_defaults(tool)
         if tool == "agy":
@@ -384,7 +384,9 @@ class ChatToolSettingsMixin:
             else:
                 self._restore_tool_setting_choices(selected)
         else:
-            self._refresh_tool_setting_choices(selected)
+            self._refresh_tool_setting_choices(
+                selected, notify_fallback=tool == "agy" and allow_fallback and not self._restored_tool_settings,
+            )
 
     def _on_tool_changed(self, _event):
         tool = self._current_tool()

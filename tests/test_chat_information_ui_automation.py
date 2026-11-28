@@ -60,6 +60,75 @@ def _information_command(frame, *, context_only=False, release=False, generation
                  "context_only": context_only, "release": release}})
 
 
+def test_long_agy_history_shares_one_background_summary_between_information_and_pages(
+    frame, monkeypatch, wait_for_wx,
+):
+    import agy_information
+
+    _, target, published, _, _ = _scoped_information_fixture(frame, monkeypatch, "agy/main")
+    target.update(agy_session_id="agy-session-a", agy_native_owner="native-owner-a")
+    owner = ["agy-session-a", "native-owner-a", None, None]
+    target["turns"] = [
+        {"model": "agy/main", "request_status": "done", "question": f"Question {index}",
+         "agy_usage_owner": owner, "agy_prompt_usage": {"totalTokens": 5}}
+        for index in range(100)
+    ]
+    measurements = agy_information._agy_session_measurements
+    calls = []
+    started, release = threading.Event(), threading.Event()
+
+    def held_measurements(chat, turns):
+        if len(turns) == 100:
+            calls.append(threading.current_thread())
+            started.set()
+            if threading.current_thread() is not threading.main_thread():
+                release.wait(4)
+        return measurements(chat, turns)
+
+    monkeypatch.setattr(agy_information, "_agy_session_measurements", held_measurements)
+    try:
+        status, pending = _information_command(frame, context_only=True)
+        assert status == 200 and pending["session_total_tokens"] is None
+        assert started.wait(1)
+        for before in (100, 99):
+            status, page = frame._remote_api_history_read_ui({"chat_id": target["id"], "limit": 1,
+                                                              "before_turn_index": before})
+            assert status == 200 and len(page["chat"]["turns"]) == 1
+            assert page["chat"]["session_usage"]["tokens"] is None
+    finally:
+        release.set()
+    wait_for_wx(lambda: any(event.get("session_total_tokens") == 500 for event in published),
+                "background AGY summary")
+    assert _information_command(frame, context_only=True)[1]["session_total_tokens"] == 500
+    assert len(calls) == 1 and calls[0] is not threading.main_thread()
+
+
+def test_repeated_cold_agy_information_reads_use_in_memory_clear_revision(frame, monkeypatch, wait_for_wx):
+    _, target, published, _, _ = _scoped_information_fixture(frame, monkeypatch, "agy/main")
+    target.update(agy_session_id="agy-session-a", agy_native_owner="native-owner-a", revision=3)
+    frame.chat_store.upsert_chat(target)
+    frame.chat_store.replace_turns(target["id"], [
+        {"model": "agy/main", "question": "Archived prompt", "request_status": "done",
+         "agy_usage_owner": ["agy-session-a", "native-owner-a", None, None],
+         "agy_prompt_usage": {"totalTokens": 45}},
+    ])
+    assert _information_command(frame, context_only=True)[0] == 200
+    wait_for_wx(lambda: any(event.get("session_total_tokens") == 45 for event in published),
+                "initial cold AGY summary")
+
+    reads = []
+    authority = frame.chat_store.get_clear_reconciliation_authority
+
+    def counted_authority(owner):
+        reads.append(owner)
+        return authority(owner)
+
+    monkeypatch.setattr(frame.chat_store, "get_clear_reconciliation_authority", counted_authority)
+    for _ in range(2):
+        assert _information_command(frame, context_only=True)[1]["session_total_tokens"] == 45
+    assert reads == []
+
+
 def test_mobile_agy_information_refreshes_quota_without_desktop_dialog(frame, monkeypatch, wait_for_wx):
     import agy_information
     import mc_frame_chat_information

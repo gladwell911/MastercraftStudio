@@ -1071,7 +1071,7 @@ class ChatRequestsMixin:
         tool = tool_for_route(route)
         if tool not in TOOL_SETTING_FIELDS or tool_for_route((chat or {}).get("model")) != tool:
             return None, ""
-        pending = self._saved_chat_tool_settings(chat, tool) or self._last_chat_tool_settings(chat, tool, turns)
+        pending, _ = self._chat_tool_settings_selection(chat, tool, turns)
         if not pending or not any(pending.get(key) for key in TOOL_SETTING_FIELDS[tool]):
             return None, ""
         options, error = self._remote_tool_settings_catalog(chat, tool)
@@ -1128,9 +1128,7 @@ class ChatRequestsMixin:
             settings, settings_notice = (self._remote_submission_tool_settings(chat, resolved_model, turns)
                                          if source == "rc" else (None, ""))
         except ToolSettingsUnavailable as exc:
-            if not expected_kimi_prompt_id:
-                return False, str(exc)
-            settings, settings_notice = None, ""
+            return False, str(exc)
         agy_queued = False
         if resolved_model == AGY_MODEL_ID:
             try:

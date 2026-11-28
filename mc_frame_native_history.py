@@ -590,4 +590,8 @@ class NativeHistoryMixin:
             if not isinstance(target.get("turns"), list):
                 target["turns"] = turns
             self._schedule_next_agy_tool_turn(owner, turns)
+        if session.identity.provider == "agy" and target is not None and (
+                recovered or changed["turn_count"] != prior_count):
+            self._invalidate_agy_usage_summary(owner)
+            self._refresh_chat_information(target)
         return 200, {}

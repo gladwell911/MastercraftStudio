@@ -149,7 +149,8 @@ def test_remote_kimi_chat_inherits_desktop_defaults_and_keeps_its_own_unsent_sel
                for item in frame._tool_mode_menu.GetMenuItems())
 
 
-def test_agy_new_chat_inherits_desktop_settings(frame, monkeypatch, tmp_path, wait_for_wx):
+@pytest.mark.parametrize("catalog_changed", [False, True])
+def test_agy_new_chat_inherits_desktop_settings(frame, monkeypatch, tmp_path, wait_for_wx, catalog_changed):
     options = [
         {"id": "model", "category": "model", "current": "gemini-4-neon", "options": [
             {"value": "gemini-4-neon", "label": "Neon", "efforts": ["low", "high"]},
@@ -165,7 +166,8 @@ def test_agy_new_chat_inherits_desktop_settings(frame, monkeypatch, tmp_path, wa
 
     class NativeClient:
         def __init__(self, _executable, _cwd):
-            self.options = options
+            self.options = ([dict(options[0], options=options[0]["options"][:1]), *options[1:]]
+                            if catalog_changed else options)
 
         def initialize(self):
             pass
@@ -189,6 +191,8 @@ def test_agy_new_chat_inherits_desktop_settings(frame, monkeypatch, tmp_path, wa
     monkeypatch.setattr("mc_frame_agy.find_agy_executable", lambda: "agy.exe")
     monkeypatch.setattr("agy_settings.read_catalog", lambda *_args: options)
     monkeypatch.setattr(frame, "_workspace_dir_for_codex", lambda: str(tmp_path))
+    spoken = []
+    monkeypatch.setattr(frame, "_speak_text_via_screen_reader", spoken.append)
 
     try:
         choose(frame.tool_combo, "AGY")
@@ -201,8 +205,11 @@ def test_agy_new_chat_inherits_desktop_settings(frame, monkeypatch, tmp_path, wa
         event.SetEventObject(frame.new_chat_button)
         frame.new_chat_button.GetEventHandler().ProcessEvent(event)
         wait_for_wx(lambda: "已开始 AGY 聊天" in frame.GetStatusBar().GetStatusText(), "new AGY chat")
+        status = frame.GetStatusBar().GetStatusText()
+        assert ("已改用当前工具目录的默认值" in status) == catalog_changed
+        assert len([notice for notice in spoken if "已改用当前工具目录的默认值" in notice]) == int(catalog_changed)
         frame._load_state()
-        assert frame.model_combo.GetStringSelection() == "Alternate"
+        assert frame.model_combo.GetStringSelection() == ("Neon" if catalog_changed else "Alternate")
         assert frame.reasoning_combo.GetStringSelection() == "低"
         assert any(item.IsChecked() and item.GetItemLabelText() == "计划"
                    for item in frame._tool_mode_menu.GetMenuItems())
@@ -681,6 +688,38 @@ def test_cold_legacy_tool_settings_follow_latest_answer_through_partial_save_and
     assert frame.codex_speed_combo.GetStringSelection() == "Flex"
 
 
+@pytest.mark.parametrize("hydrated", [False, True])
+def test_old_chat_without_turn_settings_keeps_tool_defaults(frame, monkeypatch, hydrated):
+    frame._apply_codex_settings_catalog({
+        "models": [{"model": "sol"}, {"model": "astra",
+            "supportedReasoningEfforts": [{"reasoningEffort": "high"}],
+            "serviceTiers": [{"id": "flex", "name": "Flex"}]}],
+        "modes": [{"mode": "plan"}], "default_model": "sol",
+    }, "")
+    defaults = {"model": "astra", "effort": "high", "speed": "flex", "mode": "plan"}
+    frame.chat_store.set_meta("tool-defaults:codex", json.dumps(defaults))
+    old = {"id": "no-turn-settings", "model": DEFAULT_CODEX_MODEL, "title": "Old"}
+    frame.chat_store.upsert_chat(old)
+    frame.chat_store.replace_turns(old["id"], [
+        {"question": "Prior", "answer_md": "Done", "request_status": "done"},
+    ])
+    frame.archived_chats = [
+        frame.chat_store.load_chat(old["id"]) if hydrated else frame.chat_store.load_chat_summary(old["id"])
+    ]
+    owner = {"chat_id": old["id"]}
+    assert frame._remote_api_tool_settings_get_ui(owner)[1]["settings"] == defaults
+    sent = []
+    monkeypatch.setattr(frame, "_start_codex_worker_for_turn",
+                        lambda chat_id, turn_idx, *_: sent.append(frame._find_archived_chat(chat_id)["turns"][turn_idx]))
+    assert frame._remote_api_message_ui({**owner, "text": "Before an explicit setting"})[0] == 200
+    assert {key: sent[-1]["tool_settings"][key] for key in defaults} == defaults
+
+    changed = dict(defaults, mode="default")
+    assert frame._remote_api_tool_settings_set_ui({**owner, "settings": {"mode": "default"}})[1]["settings"] == changed
+    assert frame._remote_api_message_ui({**owner, "text": "After a partial change"})[0] == 200
+    assert {key: sent[-1]["tool_settings"][key] for key in defaults} == changed
+
+
 def test_remote_send_waits_for_cold_catalog_and_falls_back_from_stale_inherited_fields(
     frame, monkeypatch, wait_for_wx,
 ):
@@ -738,7 +777,7 @@ def test_remote_archived_kimi_preserves_fifo_when_settings_return_to_active_valu
 
     def start(chat_id, turn_idx, text, model, **_):
         _chat, turns, _is_current = frame._chat_target_for_request(chat_id)
-        started.append((text, turns[turn_idx]["tool_settings"]["permission"]))
+        started.append((text, (turns[turn_idx].get("tool_settings") or {}).get("permission")))
 
     monkeypatch.setattr(frame, "_run_kimi_turn_worker", start)
     assert frame._remote_api_tool_settings_set_ui({
@@ -756,6 +795,19 @@ def test_remote_archived_kimi_preserves_fifo_when_settings_return_to_active_valu
     assert frame._remote_api_new_chat_ui({
         "chat_id": "another-chat", "model": DEFAULT_CODEX_MODEL,
     })[0] == 200
+
+    assert frame._remote_api_tool_settings_set_ui({
+        "chat_id": owner, "settings": {"permission": "manual"},
+    })[0] == 200
+    catalog = frame._kimi_settings_catalog
+    frame._kimi_settings_catalog = {}
+    monkeypatch.setattr(frame, "_request_kimi_settings_catalog", lambda: None)
+    status, rejected = frame._remote_api_message_ui({
+        "chat_id": owner, "text": "Do not steer a changed setting", "expected_native_turn_id": "prompt",
+    })
+    assert status == 409 and "工具目录" in rejected["message"]
+    assert len(frame._find_archived_chat(owner)["turns"]) == 1
+    frame._kimi_settings_catalog = catalog
 
     for question, permission in (("second", "manual"), ("third", "auto")):
         assert frame._remote_api_tool_settings_set_ui({
