@@ -1,6 +1,30 @@
 # 当前交接
 
-更新日期 2026-11-28。日常源码工作树为 `D:/code/sj/mc`，主分支 `main` 跟踪 `origin/main`。本机日常进程的可执行文件为 `D:/code/cx/mc/mc.exe`。三家 CLI 共享会话及本轮修补已合入本地主分支。日常安装沿用现有版本。
+更新日期 2026-11-29。日常源码工作树为 `D:/code/sj/mc`，主分支 `main` 跟踪 `origin/main`。本机日常进程的可执行文件为 `D:/code/cx/mc/mc.exe`。11 月 28 日通知修补和此前三家 CLI 共享会话已合入本地主分支。日常安装沿用现有版本。
+
+## 2026-11-29 AGY 跨端与统一工具设置
+
+配对源码位于 `D:/code/sj/.build-work/agy-parity-integration/{mc,rc}`，两仓分支均为 `integration/agy-parity-and-remote-tool-settings`，已验代码为 MC `11ce023e5f574405a67163a7c866d8c3fec24761`，RC `5a73d2d5f6a7799cb2ee307810d77bd59c3fa38d`。本批为本地源码候选，未合入主分支，未打包、安装或切换日常应用。
+
+- AGY 在两端显示八行聊天信息，异步刷新用量与本机当前 AGY 账号额度。MC 和 RC 保持同一中文显示标题。清除保留聊天标识、标题、目录及待发送设置，退休旧原生会话，首问重发或下一次提问才新建原生会话。
+- Codex、AGY、Kimi Code 分别记忆桌面工具默认设置，由两端新聊继承。单聊待发送设置独立保存。已运行 Codex 回合继续使用提交配置，设置实质变化后的提问独立排队。旧 Codex 冷目录在实际启动前校验模型及档位，暂未受理的手机提交恢复草稿和附件引用。
+- 01–06 完成，07 的四项跨端验收通过，宽回归门禁待完成。两项真实回环 NATS 用例运行实际 MC 与 Flutter RC，供应商为合成 AGY ACP 1.5.19 与 Codex App Server。AGY 删除确认以 ACP 能力为门槛，真实供应商、正式连接与实体读屏待单独验收。
+
+收尾复跑 `tests/test_agy_parity_nats_e2e.py tests/test_agy_information.py`，共 6 项通过。
+
+最终宽跑 MC 223 通过、11 失败、7 跳过。失败分组为广 NATS 5、AGY 运行中清除 2、旧 Codex 审批默认迁移 4，同 11 项在本次修复前的候选 `a0b5953` 复现。RC 配套宽跑 152 通过、4 失败，另工具设置/旧速度控件定向 5 通过。RC 的 4 项在前一候选 `e39fae5` 复现。下一步按同一测试入口处理宽回归并复跑；原始主分支未建立这批失败的对照。见 [RC 测试说明](../../rc/docs/current/testing.md#2026-11-29-agy-跨端与统一工具设置)。
+
+在集成 MC 工作树用以下命令复跑。保持同批 RC 为 `../rc`，已解析 Flutter 依赖，串行运行 wx 测试。只复跑回环时，仅保留第一项测试路径。
+
+```powershell
+$env:ZGWD_NATS_SERVER_PATH = 'D:/code/sj/mc/tools/nats-server/nats-server.exe'
+& D:/code/sj/mc/.venv/Scripts/python.exe -B -m pytest -p no:faulthandler -q `
+  tests/test_agy_parity_nats_e2e.py tests/test_chat_tool_settings_ui_automation.py `
+  tests/test_codex_worker_process.py tests/test_main_remote_nats_unit.py `
+  tests/test_agy_settings_ui_automation.py tests/test_agy_attachments_ui_automation.py `
+  tests/test_agy_clear_context.py tests/test_kimi_chat_settings_ui_automation.py `
+  tests/test_codex_command_approval_ui_automation.py tests/test_native_session_removal.py --tb=short
+```
 
 ## 2026-11-28 纯终端会话通知积压
 
