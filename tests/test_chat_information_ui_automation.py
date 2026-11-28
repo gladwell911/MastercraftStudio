@@ -60,6 +60,57 @@ def _information_command(frame, *, context_only=False, release=False, generation
                  "context_only": context_only, "release": release}})
 
 
+def test_mobile_agy_information_refreshes_quota_without_desktop_dialog(frame, monkeypatch, wait_for_wx):
+    import agy_information
+    import mc_frame_chat_information
+
+    desktop, target, published, _, _ = _scoped_information_fixture(frame, monkeypatch, "agy/main")
+    target.update(agy_session_id="agy-session-a", agy_native_owner="native-owner-a",
+                  native_account="private-account", native_identity="private-native-identity")
+    turn = {"model": "agy/main", "session_id": "agy-session-a", "request_status": "done",
+            "agy_usage_owner": ["agy-session-a", "native-owner-a", "private-account", "private-native-identity"],
+            "agy_context_tokens": [145, 2048], "agy_prompt_usage": {"totalTokens": 12345}}
+    target["turns"] = [turn]
+    clock = SimpleNamespace(now=100)
+    monkeypatch.setattr(agy_information, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    reads = []
+
+    def read_quota():
+        reads.append(clock.now)
+        return "", {"Gemini 周限额": ("93%" if clock.now == 100 else "94%", None)}, clock.now
+
+    monkeypatch.setattr(mc_frame_chat_information, "read_agy_quota", read_quota)
+
+    def information_events():
+        return [event for event in published if event["type"] == "chat_information_changed"]
+
+    status, snapshot = _information_command(frame)
+    assert status == 200, snapshot
+    assert snapshot["detail_rows"] == [
+        "当前上下文：已用 7.1%（145 / 2048 token）", "会话累计 token：12345",
+        "当前缓存命中：暂不可用", "累计缓存命中：暂不可用", "Gemini 周限额：查询中",
+        "Gemini 5 小时限额：查询中", "Claude 和 GPT 共用周限额：查询中",
+        "Claude 和 GPT 共用 5 小时限额：查询中",
+    ]
+    assert snapshot["session_total_tokens"] == 12345
+    assert snapshot["identity"][:3] == ["phone-a", "agy/main", "agy-session-a"]
+    assert len(snapshot["identity"][3]) == 64 and "private-account" not in str(snapshot)
+    wait_for_wx(lambda: bool(information_events()), "mobile AGY quota push")
+    first = information_events()[-1]
+    assert first["detail_rows"][4] == "Gemini 周限额：剩余 93%，重置时间暂不可用"
+    assert first["subscription_id"] == "phone-page" and first["generation"] == 1
+    assert first["revision"] > snapshot["revision"]
+    assert reads == [100]
+
+    clock.now += 60
+    assert _information_command(frame, context_only=True)[1]["detail_rows"][4] == "Gemini 周限额：已过期"
+    assert reads == [100]
+    assert _information_command(frame)[0] == 200
+    wait_for_wx(lambda: "剩余 94%" in information_events()[-1]["detail_rows"][4], "refreshed mobile AGY quota")
+    assert reads == [100, 160]
+    assert frame._current_chat_state is desktop and frame._chat_information_dialog is None
+
+
 def test_mobile_information_reads_archived_owner_without_switching_desktop(frame, monkeypatch):
     desktop, target, published, reads, ready = _scoped_information_fixture(frame, monkeypatch)
     status, snapshot = _information_command(frame)

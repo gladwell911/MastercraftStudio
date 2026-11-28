@@ -5,6 +5,8 @@ import threading
 import time
 from datetime import datetime
 
+from agy_acp import AGY_MODEL_ID
+
 
 CODEX_QUOTA_FIELDS = ("codex_account_label", "codex_chat_information_account_owner",
                       "codex_weekly_quota", "codex_weekly_quota_status")
@@ -79,16 +81,19 @@ class ChatInformationSubscriptions:
         detail_rows = frame._chat_information_rows(chat, model)
         # Keep the mobile four-row contract after the desktop added cache hits.
         rows = detail_rows[:2] + detail_rows[-2:]
-        identity = frame._chat_information_identity(chat, model)
-        provider = "codex" if model.startswith("codex/") else "kimi"
-        owner = frame._information_cache_owner(chat, provider)
+        identity = list(frame._chat_information_identity(chat, model))
+        if model == AGY_MODEL_ID:
+            owner_token = identity[3]
+            owner_generation = max(0, int(chat.get("revision") or 0))
+        else:
+            provider = "codex" if model.startswith("codex/") else "kimi"
+            _, _, owner_token, owner_generation = frame._information_cache_owner(chat, provider)
         # Account identity is only a comparison token on the phone.
-        identity = list(identity)
-        identity[3] = hashlib.sha256(str(owner[2]).encode()).hexdigest()
+        identity[3] = hashlib.sha256(str(owner_token).encode()).hexdigest()
         key = identity[0]
         previous = self.snapshots.get(key)
         revision = previous[2] if previous else 0
-        owner_identity = tuple(identity) + (int(owner[3]),)
+        owner_identity = tuple(identity) + (owner_generation,)
         total = frame._session_total_tokens(chat, model)
         facts = (tuple(detail_rows), total)
         if previous is None or previous[:2] != (owner_identity, facts):
@@ -96,7 +101,7 @@ class ChatInformationSubscriptions:
             self.snapshots[key] = (owner_identity, facts, revision)
         return {"chat_id": key, "subscription_id": subscription["subscription_id"],
                 "generation": subscription["generation"], "identity": identity,
-                "owner_generation": int(owner[3]), "revision": revision, "rows": rows,
+                "owner_generation": owner_generation, "revision": revision, "rows": rows,
                 "detail_rows": detail_rows, "session_total_tokens": total}
 
     def command(self, payload):
@@ -152,6 +157,10 @@ class ChatInformationSubscriptions:
         chat_id = str(chat.get("id") or "")
         if not self.interested(chat_id):
             return False
+        if model == AGY_MODEL_ID:
+            if not context_only:
+                self.frame._request_agy_quota(chat)
+            return True
         identity = self.frame._chat_information_identity(chat, model)
         provider = "codex" if model.startswith("codex/") else "kimi"
         owner = self.frame._information_cache_owner(chat, provider)

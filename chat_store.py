@@ -18,7 +18,8 @@ from chat_store_schema import ChatStoreSchemaMixin, MAX_INT64, V2_MIGRATION_KEY
 from context_usage import NATIVE_USAGE_FIELDS
 from execution_projection import canonical_answer_timestamp, should_show_execution_step
 from native_history import (
-    CODEX_STORAGE_FIELDS, NATIVE_CHAT_FIELDS, NativeSessionIdentity, NativeSessionSnapshot, merge_native_title,
+    AGY_CLEAR_BINDING_FIELDS, CODEX_STORAGE_FIELDS, NATIVE_CHAT_FIELDS,
+    NativeSessionIdentity, NativeSessionSnapshot, merge_native_title,
 )
 
 
@@ -146,6 +147,8 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
             "provider_message_id", "created_at", "codex_service_tier",
         }
         snapshot = {key: payload[key] for key in allowed if key in payload}
+        if payload.get("model") == AGY_MODEL_ID and isinstance(payload.get("tool_settings"), dict):
+            snapshot["tool_settings"] = payload["tool_settings"]
         snapshot["canonical_turn_id"] = turn_id
         snapshot["canonical_message_id"] = message_id
         return snapshot
@@ -198,7 +201,7 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
                                   "title_updated_at", "pinned", "detail_panel_mode"):
                         merged[field] = chat[field]
                 self._upsert_chat_conn(conn, merged)
-            chat = conn.execute("SELECT metadata_json FROM chats WHERE id=?", (owner,)).fetchone()
+            chat = conn.execute("SELECT model,metadata_json FROM chats WHERE id=?", (owner,)).fetchone()
             if chat is None:
                 raise KeyError("CHAT_NOT_FOUND")
             if pending_turns is not None:
@@ -241,16 +244,17 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
             conn.execute("UPDATE v2_chat_state SET revision=?,execution_sequence=0 WHERE chat_id=?", (revision, owner))
             conn.execute("INSERT INTO read_generations(chat_id,generation) VALUES(?,?) ON CONFLICT(chat_id) DO UPDATE SET generation=excluded.generation", (owner, uuid.uuid4().hex))
             metadata = self._json_dict(chat["metadata_json"])
-            if metadata.get("codex_thread_id"):
+            if chat["model"] == AGY_MODEL_ID or metadata.get("codex_thread_id"):
                 identity = metadata.get("native_identity")
-                if not identity and (storage := metadata.get("codex_storage_id")):
+                agy = chat["model"] == AGY_MODEL_ID
+                if not identity and not agy and (storage := metadata.get("codex_storage_id")):
                     identity = NativeSessionIdentity(pair, "codex", storage, metadata["codex_thread_id"]).chat_id
                 if identity:
                     conn.execute("INSERT OR IGNORE INTO meta(key,value) VALUES(?, '1')",
                                  (f"retired-native-history:{identity}",))
                     conn.execute("DELETE FROM native_history_owners WHERE native_chat_id=? AND chat_id=?",
                                  (identity, owner))
-                for field in (*CODEX_STORAGE_FIELDS, *NATIVE_CHAT_FIELDS):
+                for field in (AGY_CLEAR_BINDING_FIELDS if agy else (*CODEX_STORAGE_FIELDS, *NATIVE_CHAT_FIELDS)):
                     metadata.pop(field, None)
             metadata.update(dict.fromkeys(NATIVE_USAGE_FIELDS))
             metadata.update({
@@ -967,7 +971,9 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
             if not previous or appended or recovered:
                 chat["updated_at"] = max(previous.get("updated_at", 0), snapshot.updated_at)
             if not previous:
-                chat.update(title=snapshot.title or snapshot.cwd, title_source="native",
+                is_agy = snapshot.identity.provider == "agy"
+                chat.update(title="新聊天" if is_agy else snapshot.title or snapshot.cwd,
+                            title_source="default" if is_agy else "native",
                             title_updated_at=snapshot.title_observed_at or snapshot.updated_at,
                             title_revision=1)
             if merge_title:
@@ -1371,6 +1377,33 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
                     return False
             return False
 
+    def bind_agy_session_for_turn(self, chat_id, index, scope, revision, turn, binding):
+        """Bind and persist the first pending prompt before native submission."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            owner = self._turn_owner_conn(conn, chat_id, scope, revision)
+            if (owner is None or owner.get("agy_session_id")
+                    or conn.execute("SELECT 1 FROM meta WHERE key=?",
+                                    (f"retired-native-history:{binding['native_identity']}",)).fetchone()):
+                return False
+            row = conn.execute("SELECT payload_json FROM turns WHERE chat_id=? AND turn_index=?",
+                               (chat_id, index)).fetchone()
+            existing = self._json_dict(row["payload_json"]) if row is not None else {}
+            token = turn.get("_provider_request_id")
+            if not token or (row is not None and (
+                    existing.get("_provider_request_id") != token or existing.get("request_status") != "pending")):
+                return False
+            if row is None and conn.execute(
+                "SELECT COALESCE(MAX(turn_index)+1,0) FROM turns WHERE chat_id=?", (chat_id,),
+            ).fetchone()[0] != index:
+                return False
+            owner.pop("model")
+            owner.update(binding)
+            conn.execute("UPDATE chats SET metadata_json=? WHERE id=?",
+                         (json.dumps(owner, ensure_ascii=False), chat_id))
+            self._write_turn_conn(conn, chat_id, index, dict(existing, **turn))
+            return True
+
     def commit_agy_terminal(self, chat_id, index, scope, revision, turn, terminal):
         """Commit the original accepted turn before reporting a known AGY result."""
         with self._connect() as conn:
@@ -1560,6 +1593,16 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
             ).fetchall()
         turns = [payload for payload in (self._json_dict(row["payload_json"]) for row in rows) if payload]
         return self._restore_answer_times(chat_id, turns)
+
+    def load_first_question(self, chat_id: str) -> str:
+        with self._connect() as conn:
+            row = conn.execute(
+                """SELECT json_extract(payload_json, '$.question') AS question FROM turns
+                WHERE chat_id=? AND trim(json_extract(payload_json, '$.question'), char(9,10,13,32)) <> ''
+                ORDER BY turn_index LIMIT 1""",
+                (self.normalize_chat_id(chat_id),),
+            ).fetchone()
+        return str(row["question"]).strip() if row else ""
 
     def _restore_answer_times(self, chat_id: str, turns: list[dict], start: int = 0) -> list[dict]:
         missing = [start + index for index, turn in enumerate(turns)

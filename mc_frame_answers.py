@@ -1015,7 +1015,8 @@ class AnswersMixin:
                     self._record_received_attachment(target_turns[turn_idx], attachment)
                 self._refresh_context_usage_after_done(target_chat, target_turns, turn_idx, used_model)
             self._active_request_count = 0
-            if chat_id and chat_id not in {self.active_chat_id, self.current_chat_id, ""} and isinstance(target_chat, dict):
+            if (used_model != AGY_MODEL_ID and chat_id and chat_id not in {self.active_chat_id, self.current_chat_id}
+                    and isinstance(target_chat, dict)):
                 title = self._summarize_last_turn_locally(target_turns)
                 if title and not target_chat.get("title_manual"):
                     target_chat["title"] = title
