@@ -1,5 +1,7 @@
 """Keyboard-accessible settings for the next desktop question."""
 
+import json
+import sqlite3
 import threading
 
 import wx
@@ -24,6 +26,11 @@ KIMI_MODES = (("default", "关闭计划模式"), ("plan", "计划模式"))
 KIMI_PERMISSIONS = (("auto", "自动审批"), ("manual", "逐次询问"), ("yolo", "免审批"))
 KIMI_EFFORT_NAMES = {**EFFORT_NAMES, "off": "关闭", "on": "开启"}
 UNAVAILABLE = "此工具不支持"
+TOOL_SETTING_FIELDS = {
+    "codex": ("model", "effort", "speed", "mode"),
+    "agy": ("model", "effort", "mode"),
+    "kimi": ("model", "effort", "mode", "permission"),
+}
 
 
 def tool_for_route(model):
@@ -34,6 +41,44 @@ def tool_for_route(model):
     if is_kimi_model(model):
         return "kimi"
     return "other"
+
+
+def effective_tool_settings(tool, options, selected):
+    """Resolve the pending choices against the selected model's live catalog."""
+    defaults = options.get("defaults", {})
+    catalog_defaults = options.get("catalog_defaults", {})
+
+    def resolve(key, choices, default):
+        values = dict(choices)
+        value = selected.get(key)
+        if value and value in values:
+            return value
+        if default and default in values:
+            return default
+        if value:
+            catalog_default = catalog_defaults.get(key)
+            if catalog_default and catalog_default in values:
+                return catalog_default
+            return next((key for key in values if key), "")
+        return next(iter(values), "")
+
+    model = resolve("model", options.get("models", ()), defaults.get("model"))
+    capabilities = options.get("model_options", {}).get(model, {})
+    efforts = capabilities.get("efforts", ())
+    speeds = capabilities.get("speeds")
+    if speeds is None and tool in TOOL_SETTING_FIELDS:
+        speeds = [("standard", "标准")]
+    settings = {
+        "tool": tool, "model": model,
+        "effort": resolve("effort", efforts, capabilities.get("default_effort", defaults.get("effort"))),
+        "speed": resolve("speed", speeds or (), defaults.get("speed")),
+        "mode": resolve("mode", options.get("modes", ()), defaults.get("mode")),
+    }
+    if tool == "kimi":
+        settings["permission"] = resolve("permission", KIMI_PERMISSIONS, "auto")
+    if tool == "codex" and selected.get("explicit"):
+        settings["explicit"] = True
+    return settings
 
 
 class ChatModelCombo(wx.ComboBox):
@@ -64,6 +109,7 @@ class ChatToolSettingsMixin:
         self._tool_mode = ""
         self._codex_settings_explicit = False
         self._restored_tool_settings = {}
+        self._restored_tool_settings_fallback = False
         self._unavailable_tool_settings = set()
         self._tool_mode_menu_ids = []
         self._tool_route = DEFAULT_CODEX_MODEL
@@ -84,11 +130,11 @@ class ChatToolSettingsMixin:
             row.Add(combo, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
         self._refresh_tool_setting_choices()
 
-    def _tool_settings_options(self, tool):
+    def _tool_settings_options(self, tool, *, chat=None):
         if tool == "codex":
             if self._codex_settings_catalog:
                 return self._codex_settings_catalog
-            config = codex_cli_config_for_model(self._tool_route)
+            config = codex_cli_config_for_model((chat or {}).get("model") or self._tool_route)
             model = config.get("model", "")
             effort = config.get("model_reasoning_effort", "")
             return {
@@ -99,7 +145,7 @@ class ChatToolSettingsMixin:
                 "defaults": {"model": model, "effort": effort, "speed": "standard", "mode": "default"},
             }
         if tool == "agy":
-            return self._agy_tool_settings_options()
+            return self._agy_tool_settings_options(chat)
         if tool == "kimi":
             return self._kimi_settings_catalog or {
                 "modes": KIMI_MODES, "defaults": {"speed": "standard", "mode": "default"},
@@ -128,6 +174,81 @@ class ChatToolSettingsMixin:
     def _current_tool(self):
         return self._selected_tool_value(self.tool_combo)
 
+    def _tool_defaults(self, tool):
+        store = getattr(self, "chat_store", None)
+        if tool not in TOOL_SETTING_FIELDS or store is None:
+            return {}
+        try:
+            saved = json.loads(store.get_meta(f"tool-defaults:{tool}") or "{}")
+        except (ValueError, sqlite3.Error):
+            return {}
+        if not isinstance(saved, dict):
+            return {}
+        return {key: saved[key] for key in TOOL_SETTING_FIELDS[tool]
+                if isinstance(saved.get(key), str) and saved[key]}
+
+    def _record_desktop_tool_preferences(self, settings, chat, *, changed=()):
+        tool = settings.get("tool")
+        if tool not in TOOL_SETTING_FIELDS:
+            return
+        chosen = {key: settings[key] for key in TOOL_SETTING_FIELDS[tool] if settings.get(key)}
+        if self._restored_tool_settings:
+            chosen = dict(self._restored_tool_settings, **{key: chosen[key] for key in changed if key in chosen})
+            chosen = {key: chosen[key] for key in TOOL_SETTING_FIELDS[tool] if chosen.get(key)}
+        store = getattr(self, "chat_store", None)
+        previous_defaults = self._tool_defaults(tool)
+        defaults = {**previous_defaults, **chosen}
+        if store is not None and defaults != previous_defaults:
+            try:
+                store.set_meta(f"tool-defaults:{tool}", json.dumps(defaults, ensure_ascii=False))
+            except sqlite3.Error:
+                self.SetStatusText("暂时无法保存此工具的默认设置。")
+        route = (chat or {}).get("model")
+        if chat and (tool_for_route(route) == tool or not route):
+            pending = dict(chosen, tool=tool)
+            if settings.get("explicit"):
+                pending["explicit"] = True
+            if pending != chat.get("chat_tool_settings"):
+                chat["chat_tool_settings"] = pending
+                self._mark_chat_metadata_dirty(chat)
+                self._defer_chat_state_save()
+
+    def _inherit_chat_tool_settings(self, chat):
+        tool = tool_for_route(chat.get("model"))
+        if tool not in TOOL_SETTING_FIELDS:
+            return
+        defaults = self._tool_defaults(tool)
+        chat["chat_tool_settings"] = dict(defaults, tool=tool)
+        if tool == "codex" and defaults.get("model"):
+            chat["chat_tool_settings"]["explicit"] = True
+        if tool == "codex" and defaults.get("speed"):
+            effective = effective_tool_settings(tool, self._tool_settings_options(tool, chat=chat), defaults)
+            self._set_codex_service_tier_for_chat(chat, effective["speed"])
+        if tool == "agy" and defaults:
+            chat["agy_desktop_settings"] = True
+
+    @staticmethod
+    def _saved_chat_tool_settings(chat, tool):
+        pending = (chat or {}).get("chat_tool_settings")
+        if isinstance(pending, dict) and pending.get("tool") == tool:
+            return pending
+        return None
+
+    def _chat_tool_settings_selection(self, chat, tool):
+        pending = self._saved_chat_tool_settings(chat, tool)
+        last_turn = next((turn["tool_settings"] for turn in reversed((chat or {}).get("turns") or [])
+                          if isinstance(turn, dict) and isinstance(turn.get("tool_settings"), dict)
+                          and turn["tool_settings"].get("tool") == tool), None)
+        selected = pending or last_turn
+        if selected is not None:
+            return dict(selected), pending is not None
+        defaults = self._tool_defaults(tool)
+        if tool == "agy":
+            defaults.update(self._agy_prior_tool_settings(chat))
+        if tool == "codex" and defaults.get("model"):
+            defaults["explicit"] = True
+        return defaults, True
+
     def _pending_tool_settings(self):
         tool = self._current_tool()
         settings = {"tool": tool, "model": self._selected_tool_value(self.model_combo),
@@ -143,27 +264,21 @@ class ChatToolSettingsMixin:
         selected = selected or {}
         tool = self._current_tool()
         options = self._tool_settings_options(tool)
-        defaults = options.get("defaults", {})
         if tool == "other":
-            defaults = {"model": self._tool_route}
-        self._set_tool_choices(self.model_combo, options.get("models", ()), selected.get("model", defaults.get("model")))
-        model = self._selected_tool_value(self.model_combo)
+            options = dict(options, defaults={"model": self._tool_route})
+        effective = effective_tool_settings(tool, options, selected)
+        models = options.get("models", ())
+        model = effective["model"]
+        self._set_tool_choices(self.model_combo, models, model)
         model_options = options.get("model_options", {}).get(model, {})
-        efforts = model_options.get("efforts", ())
-        effort = selected.get("effort")
-        if effort not in dict(efforts):
-            effort = model_options.get("default_effort", defaults.get("effort"))
-        self._set_tool_choices(self.reasoning_combo, efforts, effort)
+        self._set_tool_choices(self.reasoning_combo, model_options.get("efforts", ()), effective["effort"])
         speeds = model_options.get("speeds")
-        if speeds is None and tool in {"agy", "kimi", "codex"}:
+        if speeds is None and tool in TOOL_SETTING_FIELDS:
             speeds = [("standard", "标准")]
-        self._set_tool_choices(self.codex_speed_combo, speeds or (), selected.get("speed", defaults.get("speed")))
-        modes = dict(options.get("modes", ()))
-        mode = selected.get("mode")
-        self._tool_mode = mode if mode in modes else defaults.get("mode", "")
+        self._set_tool_choices(self.codex_speed_combo, speeds or (), effective["speed"])
+        self._tool_mode = effective["mode"]
         if tool == "kimi":
-            permission = selected.get("permission")
-            self._kimi_permission = permission if permission in dict(KIMI_PERMISSIONS) else "auto"
+            self._kimi_permission = effective["permission"]
         self._refresh_tool_mode_menu()
 
     def _desktop_tool_settings_error(self, settings):
@@ -200,40 +315,46 @@ class ChatToolSettingsMixin:
             return
         self._tool_route = route
         self._restored_tool_settings = {}
+        self._restored_tool_settings_fallback = False
         self._unavailable_tool_settings.clear()
         self._codex_settings_explicit = False
         self._set_tool_choices(self.tool_combo, TOOLS, tool)
-        self._refresh_tool_setting_choices()
+        self._refresh_tool_setting_choices(self._tool_defaults(tool))
 
     def _sync_tool_settings_from_chat(self, chat, route):
         self._select_tool_route(route)
-        self._codex_settings_explicit = False
-        selected = next((turn["tool_settings"] for turn in reversed((chat or {}).get("turns") or [])
-                         if isinstance(turn, dict) and isinstance(turn.get("tool_settings"), dict)
-                         and turn["tool_settings"].get("tool") == self._current_tool()), None)
-        selected = dict(selected or {})
+        tool = self._current_tool()
+        selected, allow_fallback = self._chat_tool_settings_selection(chat, tool)
+        self._codex_settings_explicit = bool(selected.get("explicit"))
         self._restored_tool_settings = {}
+        self._restored_tool_settings_fallback = allow_fallback
         self._unavailable_tool_settings.clear()
         if is_codex_model(route):
             for key, value in codex_cli_config_for_model(route).items():
                 selected.setdefault("effort" if key == "model_reasoning_effort" else key, value)
-            selected.setdefault("speed", self._codex_service_tier_for_chat(chat) or "standard")
+            if speed := self._codex_service_tier_for_chat(chat):
+                selected["speed"] = speed
             if not self._codex_settings_catalog and (selected.get("model") or selected.get("effort")
                                                      or selected.get("mode") not in (None, "", "default")):
                 self._restored_tool_settings = dict(selected)
                 self._request_codex_settings_catalog()
-        elif route == AGY_MODEL_ID and not selected:
-            selected = self._agy_prior_tool_settings(chat)
+        elif route == AGY_MODEL_ID:
+            selected = {**self._agy_prior_tool_settings(chat), **selected}
+            if not self._agy_tool_settings_options().get("models") and selected:
+                self._restored_tool_settings = dict(selected)
+                self._request_agy_settings_catalog()
         elif is_kimi_model(route):
             if route != "kimi/main":
                 selected.setdefault("model", kimi_model_to_server_alias(route))
             if not self._kimi_settings_catalog:
                 self._restored_tool_settings = dict(selected)
             self._request_kimi_settings_catalog()
-        tool = self._current_tool()
         if ((tool == "codex" and self._codex_settings_catalog)
                 or (tool == "kimi" and self._kimi_settings_catalog)):
-            self._restore_tool_setting_choices(selected)
+            if allow_fallback:
+                self._refresh_tool_setting_choices(selected)
+            else:
+                self._restore_tool_setting_choices(selected)
         else:
             self._refresh_tool_setting_choices(selected)
 
@@ -247,9 +368,12 @@ class ChatToolSettingsMixin:
             self._tool_route = {"codex": DEFAULT_CODEX_MODEL, "agy": AGY_MODEL_ID,
                                 "kimi": "kimi/main", "other": "claudecode/default"}[tool]
             self._codex_settings_explicit = False
-            self._restored_tool_settings = {}
+            self._restored_tool_settings = self._tool_defaults(tool)
+            self._restored_tool_settings_fallback = True
             self._unavailable_tool_settings.clear()
-            self._refresh_tool_setting_choices()
+            self._refresh_tool_setting_choices(self._restored_tool_settings)
+            if tool == "codex" and self._restored_tool_settings.get("model"):
+                self._codex_settings_explicit = True
         self._on_model_changed(None)
         if tool == "codex":
             self._request_codex_settings_catalog()
@@ -263,6 +387,8 @@ class ChatToolSettingsMixin:
         self._on_tool_setting_changed(event)
         self._refresh_tool_setting_choices(self._pending_tool_settings())
         self._on_model_changed(event)
+        self._record_desktop_tool_preferences(self._pending_tool_settings(), self._visible_codex_speed_chat(),
+                                              changed=("model", "effort", "speed"))
         if self._current_tool() == "kimi":
             choice = self._selected_tool_value(self.model_combo).rsplit("/", 1)[-1]
             label = self.model_combo.GetStringSelection()
@@ -276,6 +402,9 @@ class ChatToolSettingsMixin:
             self._unavailable_tool_settings.discard("effort")
         if self._current_tool() == "codex":
             self._codex_settings_explicit = True
+        if event is not None and event.GetEventObject() is self.reasoning_combo:
+            self._record_desktop_tool_preferences(self._pending_tool_settings(), self._visible_codex_speed_chat(),
+                                                  changed=("effort",))
 
     def _on_tool_model_focus(self, event):
         event.Skip()
@@ -348,7 +477,10 @@ class ChatToolSettingsMixin:
                 selection["model"] = kimi_model_to_server_alias(self._tool_route)
             restored = self._restored_tool_settings
             self._restored_tool_settings = {}
-            self._restore_tool_setting_choices(dict(selection, **restored))
+            if self._restored_tool_settings_fallback:
+                self._refresh_tool_setting_choices(dict(selection, **restored))
+            else:
+                self._restore_tool_setting_choices(dict(selection, **restored))
             if not default:
                 self.SetStatusText("Kimi Code 没有可用的默认模型，请选择模型或检查 Kimi CLI 配置")
 
@@ -415,7 +547,10 @@ class ChatToolSettingsMixin:
             restored = self._restored_tool_settings
             self._restored_tool_settings = {}
             current = {key: value for key, value in self._pending_tool_settings().items() if value}
-            self._restore_tool_setting_choices(dict(current, **restored))
+            if self._restored_tool_settings_fallback:
+                self._refresh_tool_setting_choices(dict(current, **restored))
+            else:
+                self._restore_tool_setting_choices(dict(current, **restored))
 
     def _append_tool_modes(self, menu, id_refs):
         options = self._tool_settings_options(self._current_tool())
@@ -464,6 +599,8 @@ class ChatToolSettingsMixin:
             self._restored_tool_settings["mode"] = mode
         self._tool_mode = mode
         self._refresh_tool_mode_menu()
+        self._record_desktop_tool_preferences(self._pending_tool_settings(), self._visible_codex_speed_chat(),
+                                              changed=("mode",))
         self.SetStatusText(f"下一回合的工具模式：{label}")
 
     def _append_kimi_permissions(self, menu, id_refs):
@@ -486,4 +623,6 @@ class ChatToolSettingsMixin:
             self._restored_tool_settings["permission"] = mode
         self._kimi_permission = mode
         self._refresh_tool_mode_menu()
+        self._record_desktop_tool_preferences(self._pending_tool_settings(), self._visible_codex_speed_chat(),
+                                              changed=("permission",))
         self.SetStatusText(f"下一回合的 Kimi 执行审批：{label}")

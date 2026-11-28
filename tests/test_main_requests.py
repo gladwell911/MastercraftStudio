@@ -1735,6 +1735,9 @@ def test_new_chat_preserves_current_codex_speed_combo_selection(frame, monkeypat
     frame.model_combo.SetValue(main.model_display_name(main.DEFAULT_CODEX_MODEL))
     frame._current_chat_state["model"] = main.DEFAULT_CODEX_MODEL
     frame.codex_speed_combo.SetValue("快速")
+    event = wx.CommandEvent(wx.wxEVT_COMBOBOX, frame.codex_speed_combo.GetId())
+    event.SetEventObject(frame.codex_speed_combo)
+    frame.codex_speed_combo.GetEventHandler().ProcessEvent(event)
     monkeypatch.setattr(frame, "_save_state", lambda *args, **kwargs: None)
     monkeypatch.setattr(frame, "_push_remote_history_changed", lambda *args, **kwargs: None)
     monkeypatch.setattr(frame, "_refresh_openclaw_sync_lifecycle", lambda *args, **kwargs: None)

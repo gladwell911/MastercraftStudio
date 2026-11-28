@@ -1224,7 +1224,10 @@ class ChatRequestsMixin:
         resolved_model = bindings.app.normalize_model_id(model or self._resolve_current_model() or "")
         if (tool_settings and tool_settings.get("tool") == "agy"
                 and is_codex_model((candidate or {}).get("model"))):
-            return self._start_agy_handoff(candidate, candidate_turns, q, tool_settings, requested_attachments)
+            result = self._start_agy_handoff(candidate, candidate_turns, q, tool_settings, requested_attachments)
+            if result[0]:
+                self._record_desktop_tool_preferences(tool_settings, None)
+            return result
         agy_queued = False
         if resolved_model == AGY_MODEL_ID:
             try:
@@ -1649,6 +1652,8 @@ class ChatRequestsMixin:
                 raise RuntimeError("Provider rejected submission")
         except Exception as exc:
             return rollback_rejected_start(turn_idx, exc)
+        if question_origin == "mc" and not automatic_clear_resend and tool_settings:
+            self._record_desktop_tool_preferences(tool_settings, self._current_chat_state)
         if turn_idx == 0:
             self._schedule_first_question_auto_title(chat_id or self.active_chat_id, display_question)
         if automatic_clear_resend:
@@ -1911,7 +1916,6 @@ class ChatRequestsMixin:
                 focused_control.SetFocus()
             return False
 
-        previous_codex_service_tier = self._current_codex_service_tier()
         self.view_mode = "active"
         self.view_history_id = None
         self._pending_context_usage_by_turn = {}
@@ -1955,8 +1959,7 @@ class ChatRequestsMixin:
         self._current_chat_state["model"] = model
         self._write_active_codex_session_state_to_chat(self._current_chat_state)
         self._write_active_kimi_session_state_to_chat(self._current_chat_state)
-        if is_codex_model(model):
-            self._current_chat_state["codex_service_tier"] = previous_codex_service_tier
+        self._inherit_chat_tool_settings(self._current_chat_state)
         self._sync_codex_speed_combo_from_chat(self._current_chat_state)
         if is_openclaw_model(self.selected_model):
             self._openclaw_session_id_for_active_chat()

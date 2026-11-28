@@ -45,6 +45,164 @@ def send(frame, question):
     assert frame.input_edit.GetValue() == ""
 
 
+def choose_menu(menu, label):
+    item = next(item for item in menu.GetMenuItems() if item.GetItemLabelText() == label)
+    menu.ProcessEvent(wx.CommandEvent(wx.wxEVT_MENU, item.GetId()))
+
+
+def test_new_codex_chat_inherits_desktop_selection_after_restart(frame, monkeypatch, wait_for_wx):
+    catalog = {
+        "models": [
+            {"model": "sol", "displayName": "Sol"},
+            {"model": "astra", "displayName": "Astra",
+             "supportedReasoningEfforts": [{"reasoningEffort": "high"}],
+             "additionalSpeedTiers": ["fast"]},
+        ],
+        "modes": [{"mode": "plan"}],
+        "default_model": "sol",
+    }
+    monkeypatch.setattr("mc_frame_tool_settings.CodexAppServerClient.read_tool_settings_catalog",
+                        lambda _client: catalog)
+    frame.Show()
+    frame.model_combo.SetFocus()
+    wait_for_wx(lambda: "Astra" in frame.model_combo.GetItems(), "Codex model catalog")
+
+    choose(frame.model_combo, "Astra")
+    choose(frame.codex_speed_combo, "快速")
+    choose_menu(frame._tool_mode_menu, "计划模式")
+
+    event = wx.CommandEvent(wx.wxEVT_BUTTON, frame.new_chat_button.GetId())
+    event.SetEventObject(frame.new_chat_button)
+    frame.new_chat_button.GetEventHandler().ProcessEvent(event)
+    assert frame.model_combo.GetStringSelection() == "Astra"
+    assert frame.reasoning_combo.GetStringSelection() == "高"
+    assert frame.codex_speed_combo.GetStringSelection() == "快速"
+    assert any(item.IsChecked() and item.GetItemLabelText() == "计划模式"
+               for item in frame._tool_mode_menu.GetMenuItems())
+
+    frame._load_state()
+    assert frame.model_combo.GetStringSelection() == "Astra"
+    assert frame.codex_speed_combo.GetStringSelection() == "快速"
+
+
+def test_remote_kimi_chat_inherits_desktop_defaults_and_keeps_its_own_unsent_selection(
+    frame, monkeypatch, wait_for_wx,
+):
+    catalog = {
+        "models": [
+            {"model": "default-id", "display_name": "Kimi First"},
+            {"model": "alternate-id", "display_name": "Kimi Second",
+             "support_efforts": ["off", "on"], "default_effort": "off"},
+        ],
+        "default_model": "default-id",
+    }
+    monkeypatch.setattr("mc_frame_tool_settings.KimiServerClient.start", lambda _client: None)
+    monkeypatch.setattr("mc_frame_tool_settings.KimiServerClient.read_tool_settings_catalog",
+                        lambda _client: catalog)
+    choose(frame.tool_combo, "Kimi Code")
+    wait_for_wx(lambda: "Kimi Second" in frame.model_combo.GetItems(), "Kimi model catalog")
+    choose(frame.model_combo, "Kimi Second")
+    choose(frame.reasoning_combo, "开启")
+    choose_menu(frame._tool_mode_menu, "计划模式")
+    permissions = next(item.GetSubMenu() for item in frame._tool_mode_menu.GetMenuItems() if item.IsSubMenu())
+    choose_menu(permissions, "免审批")
+
+    status, result = frame._remote_api_new_chat_ui({"chat_id": "kimi-first", "model": "kimi/main"})
+    assert (status, result["accepted"]) == (200, True)
+    assert frame.model_combo.GetStringSelection() == "Kimi Second"
+    assert frame.reasoning_combo.GetStringSelection() == "开启"
+    assert permissions.FindItemByPosition(2).IsChecked()
+
+    status, result = frame._remote_api_new_chat_ui({"chat_id": "kimi-next", "model": "kimi/main"})
+    assert (status, result["accepted"]) == (200, True)
+    choose(frame.reasoning_combo, "关闭")
+    choose_menu(permissions, "逐次询问")
+    assert frame._show_history_chat("kimi-first", focus_answer_list=False)
+    assert frame.reasoning_combo.GetStringSelection() == "开启"
+    assert permissions.FindItemByPosition(2).IsChecked()
+
+    status, result = frame._remote_api_new_chat_ui({"chat_id": "kimi-after-history", "model": "kimi/main"})
+    assert (status, result["accepted"]) == (200, True)
+    frame._load_state()
+    assert frame.model_combo.GetStringSelection() == "Kimi Second"
+    assert frame.reasoning_combo.GetStringSelection() == "关闭"
+    assert permissions.FindItemByPosition(1).IsChecked()
+
+    frame._apply_kimi_settings_catalog({
+        "models": [{"model": "replacement", "display_name": "Kimi Replacement",
+                    "support_efforts": ["on"], "default_effort": "on"}],
+        "default_model": "replacement",
+    }, "")
+    status, result = frame._remote_api_new_chat_ui({"chat_id": "kimi-retired", "model": "kimi/main"})
+    assert (status, result["accepted"]) == (200, True)
+    assert frame.model_combo.GetStringSelection() == "Kimi Replacement"
+    assert frame.reasoning_combo.GetStringSelection() == "开启"
+    assert permissions.FindItemByPosition(1).IsChecked()
+    assert any(item.IsChecked() and item.GetItemLabelText() == "计划模式"
+               for item in frame._tool_mode_menu.GetMenuItems())
+
+
+def test_agy_new_chat_inherits_desktop_settings(frame, monkeypatch, tmp_path, wait_for_wx):
+    options = [
+        {"id": "model", "category": "model", "current": "gemini-4-neon", "options": [
+            {"value": "gemini-4-neon", "label": "Neon", "efforts": ["low", "high"]},
+            {"value": "alternate", "label": "Alternate", "efforts": ["low", "high"]},
+        ]},
+        {"id": "thought", "category": "thought_level", "current": "high", "options": [
+            {"value": "low", "label": "Low"}, {"value": "high", "label": "High"},
+        ]},
+        {"id": "mode", "category": "mode", "current": "auto", "options": [
+            {"value": "auto", "label": "Auto"}, {"value": "plan", "label": "Plan"},
+        ]},
+    ]
+
+    class NativeClient:
+        def __init__(self, _executable, _cwd):
+            self.options = options
+
+        def initialize(self):
+            pass
+
+        def open_session(self, _session_id):
+            self.session_id = "native-created"
+
+        def native_owner(self, _pair):
+            return "test-owner"
+
+        def native_storage(self):
+            return "test-store"
+
+        def native_account(self):
+            return "test-account"
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("mc_frame_agy.AgyAcpClient", NativeClient)
+    monkeypatch.setattr("mc_frame_agy.find_agy_executable", lambda: "agy.exe")
+    monkeypatch.setattr("agy_settings.read_catalog", lambda *_args: options)
+    monkeypatch.setattr(frame, "_workspace_dir_for_codex", lambda: str(tmp_path))
+
+    try:
+        choose(frame.tool_combo, "AGY")
+        wait_for_wx(lambda: "Alternate" in frame.model_combo.GetItems(), "AGY model catalog")
+        choose(frame.model_combo, "Alternate")
+        choose(frame.reasoning_combo, "低")
+        choose_menu(frame._tool_mode_menu, "计划")
+
+        event = wx.CommandEvent(wx.wxEVT_BUTTON, frame.new_chat_button.GetId())
+        event.SetEventObject(frame.new_chat_button)
+        frame.new_chat_button.GetEventHandler().ProcessEvent(event)
+        wait_for_wx(lambda: "已开始 AGY 聊天" in frame.GetStatusBar().GetStatusText(), "new AGY chat")
+        frame._load_state()
+        assert frame.model_combo.GetStringSelection() == "Alternate"
+        assert frame.reasoning_combo.GetStringSelection() == "低"
+        assert any(item.IsChecked() and item.GetItemLabelText() == "计划"
+                   for item in frame._tool_mode_menu.GetMenuItems())
+    finally:
+        frame._close_agy_clients()
+
+
 @pytest.fixture
 def codex_model_request_gate():
     started, release = threading.Event(), threading.Event()
