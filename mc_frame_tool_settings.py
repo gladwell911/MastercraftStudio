@@ -115,8 +115,10 @@ class ChatToolSettingsMixin:
         self._tool_route = DEFAULT_CODEX_MODEL
         self._codex_settings_catalog = {}
         self._codex_settings_loading = False
+        self._codex_settings_catalog_error = ""
         self._kimi_settings_catalog = {}
         self._kimi_settings_loading = False
+        self._kimi_settings_catalog_error = ""
         self._kimi_permission = "auto"
         self._kimi_permission_items = {}
         self.tool_combo = wx.ComboBox(panel, style=wx.CB_READONLY, size=(100, -1), name="工具")
@@ -175,11 +177,11 @@ class ChatToolSettingsMixin:
         return self._selected_tool_value(self.tool_combo)
 
     def _tool_defaults(self, tool):
-        store = getattr(self, "chat_store", None)
-        if tool not in TOOL_SETTING_FIELDS or store is None:
+        load = getattr(getattr(self, "chat_store", None), "get_meta", None)
+        if tool not in TOOL_SETTING_FIELDS or not callable(load):
             return {}
         try:
-            saved = json.loads(store.get_meta(f"tool-defaults:{tool}") or "{}")
+            saved = json.loads(load(f"tool-defaults:{tool}") or "{}")
         except (ValueError, sqlite3.Error):
             return {}
         if not isinstance(saved, dict):
@@ -335,8 +337,7 @@ class ChatToolSettingsMixin:
         if is_codex_model(route):
             for key, value in codex_cli_config_for_model(route).items():
                 selected.setdefault("effort" if key == "model_reasoning_effort" else key, value)
-            if speed := self._codex_service_tier_for_chat(chat):
-                selected["speed"] = speed
+            selected.setdefault("speed", self._codex_service_tier_for_chat(chat) or "standard")
             if not self._codex_settings_catalog and (selected.get("model") or selected.get("effort")
                                                      or selected.get("mode") not in (None, "", "default")):
                 self._restored_tool_settings = dict(selected)
@@ -442,6 +443,7 @@ class ChatToolSettingsMixin:
 
     def _apply_kimi_settings_catalog(self, result, error):
         self._kimi_settings_loading = False
+        self._kimi_settings_catalog_error = "无法读取 Kimi Code 模型目录" if error else ""
         visible = self._current_tool() == "kimi"
         if error:
             if visible:
@@ -510,6 +512,7 @@ class ChatToolSettingsMixin:
 
     def _apply_codex_settings_catalog(self, result, error):
         self._codex_settings_loading = False
+        self._codex_settings_catalog_error = "无法读取 Codex 模型目录" if error else ""
         if error:
             if self._current_tool() == "codex":
                 self.SetStatusText(f"无法读取 Codex 模型目录：{error}")

@@ -34,6 +34,12 @@ def update(kind, **facts):
     print(json.dumps({"method": "session/update", "params": {"sessionId": session,
           "update": {"sessionUpdate": kind, **facts}}}), flush=True)
 
+options = [
+    {"id": "model", "category": "model", "type": "select", "currentValue": "gemini-4-neon",
+     "options": [{"value": "gemini-4-neon", "name": "Neon"}]},
+    {"id": "mode", "category": "mode", "type": "select", "currentValue": "auto",
+     "options": [{"value": "auto", "name": "Automatic"}, {"value": "plan", "name": "Plan"}]},
+]
 session = uuid.uuid4().hex
 for line in sys.stdin:
     request = json.loads(line)
@@ -46,7 +52,13 @@ for line in sys.stdin:
             "promptCapabilities": capabilities, "sessionCapabilities": {"resume": {}}}}
     elif method in {"session/new", "session/resume"}:
         session = params.get("sessionId", session)
-        result = {"sessionId": session}
+        result = {"sessionId": session, "configOptions": options}
+    elif method == "session/set_config_option":
+        option = next(option for option in options if option["id"] == params["configId"])
+        option["currentValue"] = params["value"]
+        if option["id"] == "mode":
+            Path("last-mode").write_text(params["value"], encoding="utf-8")
+        result = {"configOptions": options}
     elif method == "session/prompt":
         assert params["sessionId"] == session
         with open("prompts.jsonl", "a", encoding="utf-8") as log:
@@ -320,8 +332,9 @@ def test_agy_desktop_file_picker_preserves_input_on_missing_capability(
     ]
 
 
+@pytest.mark.parametrize("queue_after_settings_change", [False, True])
 def test_agy_rc_attachment_confirmation_and_message_retry_submit_once(
-    frame, tmp_path, wait_for_wx, agy_attachment_runtime,
+    frame, tmp_path, wait_for_wx, wait_for_wx_main_loop, agy_attachment_runtime, queue_after_settings_change,
 ):
     status, chat = frame._remote_api_new_chat({"model": "agy/main", "agy_workspace": str(tmp_path)})
     assert status == 200, chat
@@ -369,6 +382,15 @@ def test_agy_rc_attachment_confirmation_and_message_retry_submit_once(
     epoch = hello["epoch"]
     http_service.start()
     try:
+        if queue_after_settings_change:
+            assert rpc("message", text="execution probe")[0] == 200
+            wait_for_wx(agy_attachment_runtime.is_file, "running AGY prompt")
+            status, settings = frame._remote_api_tool_settings_get_ui({"chat_id": owner})
+            assert (status, settings["settings"]["mode"]) == (200, "auto")
+            status, settings = frame._remote_api_tool_settings_set_ui({
+                "chat_id": owner, "settings": {"mode": "plan"},
+            })
+            assert (status, settings["settings"]["mode"]) == (200, "plan")
         file_ids = []
         for ordinal, (name, data) in enumerate((("picture.png", PNG), ("note.txt", b"RC_RESOURCE_58E9"))):
             status, upload = rpc(
@@ -387,16 +409,25 @@ def test_agy_rc_attachment_confirmation_and_message_retry_submit_once(
         status, reply = rpc("message", **request)
         assert status == 200, reply
         assert rpc("message", **request)[0] == 200
-        wait_for_wx(lambda: agy_attachment_runtime.is_file(), "AGY attachment prompt")
-        wait_for_wx(lambda: frame._chat_target_for_request(owner)[1][0]["request_status"] == "done",
-                    "completed AGY reply")
+        if queue_after_settings_change:
+            assert len(agy_attachment_runtime.read_text(encoding="utf-8").splitlines()) == 1
+            assert not (tmp_path / "last-mode").exists()
+            assert frame._remote_api_tool_settings_set_ui({
+                "chat_id": owner, "settings": {"mode": "auto"},
+            })[0] == 200
+            (tmp_path / "finish-execution").touch()
+        wait_for_wx_main_loop(
+            lambda: frame._chat_target_for_request(owner)[1][-1]["request_status"] == "done",
+            "completed AGY attachment reply",
+        )
         frame._flush_chat_state_save()
-        wait_for_wx(lambda: frame.chat_store.load_chat(owner)["turns"][0]["request_status"] == "done",
-                    "persisted AGY reply")
-        assert frame.chat_store.count_turns(owner) == 1
+        expected_count = 2 if queue_after_settings_change else 1
+        assert frame.chat_store.count_turns(owner) == expected_count
         lines = agy_attachment_runtime.read_text(encoding="utf-8").splitlines()
-        assert len(lines) == 1
-        _, image, resource = json.loads(lines[0])
+        assert len(lines) == expected_count
+        if queue_after_settings_change:
+            assert (tmp_path / "last-mode").read_text(encoding="utf-8") == "plan"
+        _, image, resource = json.loads(lines[-1])
         assert image["type"] == "image" and base64.b64decode(image["data"]) == PNG
         assert resource["type"] == "resource" and resource["resource"]["text"] == "RC_RESOURCE_58E9"
     finally:

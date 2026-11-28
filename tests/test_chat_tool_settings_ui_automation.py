@@ -558,3 +558,133 @@ def test_settings_claim_waits_off_ui_and_rejects_changed_revision(frame, monkeyp
     finally:
         resume.set()
         lock.close()
+
+
+def test_remote_codex_tool_settings_update_only_the_target_chat(frame, monkeypatch, wait_for_wx):
+    catalog = {
+        "models": [
+            {"model": "sol", "displayName": "Sol"},
+            {"model": "astra", "displayName": "Astra",
+             "supportedReasoningEfforts": [{"reasoningEffort": "high"}],
+             "additionalSpeedTiers": ["fast"]},
+        ],
+        "modes": [{"mode": "plan"}],
+        "default_model": "sol",
+    }
+    monkeypatch.setattr("mc_frame_tool_settings.CodexAppServerClient.read_tool_settings_catalog",
+                        lambda _client: catalog)
+    frame.Show()
+    frame.model_combo.SetFocus()
+    wait_for_wx(lambda: "Astra" in frame.model_combo.GetItems(), "Codex model catalog")
+    assert frame._remote_api_new_chat_ui({"chat_id": "settings-A", "model": DEFAULT_CODEX_MODEL})[0] == 200
+    assert frame._remote_api_new_chat_ui({"chat_id": "settings-B", "model": DEFAULT_CODEX_MODEL})[0] == 200
+    status, loaded = frame._remote_api_tool_settings_get_ui({"chat_id": "settings-A"})
+    assert status == 200
+    assert loaded["tool"] == "codex"
+    assert loaded["options"]["model_options"]["astra"]["speeds"] == [
+        ("standard", "标准"), ("fast", "快速"),
+    ]
+    status, saved = frame._remote_api_tool_settings_set_ui({
+        "chat_id": "settings-A",
+        "settings": {"model": "astra", "effort": "high", "speed": "fast", "mode": "plan"},
+    })
+    assert status == 200
+    assert saved["settings"] == {"model": "astra", "effort": "high", "speed": "fast", "mode": "plan"}
+    assert frame.model_combo.GetStringSelection() != "Astra"
+    assert frame._remote_api_tool_settings_set_ui({
+        "chat_id": "settings-A", "settings": {"model": "sol", "speed": "fast"},
+    })[0] == 400
+    assert frame._show_history_chat("settings-A", focus_answer_list=False)
+    assert frame.model_combo.GetStringSelection() == "Astra"
+    assert frame.codex_speed_combo.GetStringSelection() == "快速"
+    assert frame._remote_api_new_chat_ui({"chat_id": "settings-C", "model": DEFAULT_CODEX_MODEL})[0] == 200
+    assert frame.model_combo.GetStringSelection() != "Astra"
+
+
+def test_remote_codex_speed_change_queues_with_snapshot(frame, monkeypatch, wait_for_wx_main_loop):
+    frame._apply_codex_settings_catalog({
+        "models": [{"model": "sol", "displayName": "Sol", "additionalSpeedTiers": ["fast"]}],
+        "modes": [],
+        "default_model": "sol",
+    }, "")
+    owner = "remote-settings-queue"
+    assert frame._remote_api_new_chat_ui({"chat_id": owner, "model": DEFAULT_CODEX_MODEL})[0] == 200
+    monkeypatch.setattr(frame, "_schedule_first_question_auto_title", lambda *_: None)
+    started = []
+
+    def start(chat_id, turn_idx, text, model, **_):
+        turn = frame.active_session_turns[turn_idx]
+        started.append((text, turn.get("tool_settings", {}).get("speed")))
+
+    monkeypatch.setattr(frame, "_run_codex_turn_worker", start)
+    monkeypatch.setattr(frame, "_request_codex_chat_information", lambda *_: None)
+    assert frame._remote_api_tool_settings_set_ui({
+        "chat_id": owner, "settings": {"model": "sol", "speed": "standard"},
+    })[0] == 200
+    assert frame._remote_api_message_ui({"chat_id": owner, "text": "first"})[0] == 200
+    wait_for_wx_main_loop(lambda: len(started) == 1, "first remote worker")
+    assert started == [("first", "standard")]
+
+    assert frame._remote_api_tool_settings_set_ui({
+        "chat_id": owner, "settings": {"speed": "fast"},
+    })[0] == 200
+    assert frame._remote_api_message_ui({"chat_id": owner, "text": "second"})[0] == 200
+    first, second = frame.active_session_turns
+    assert second["request_status"] == "queued"
+    assert started == [("first", "standard")]
+    assert frame._remote_api_tool_settings_set_ui({
+        "chat_id": owner, "settings": {"speed": "standard"},
+    })[0] == 200
+    first["request_status"] = "done"
+    frame._mark_chat_turns_dirty(owner, 0)
+    frame._save_state()
+    wait_for_wx_main_loop(lambda: len(started) == 2, "queued remote worker")
+    assert started == [("first", "standard"), ("second", "fast")]
+
+
+def test_remote_archived_kimi_preserves_fifo_when_settings_return_to_active_values(
+    frame, monkeypatch, wait_for_wx_main_loop,
+):
+    frame._apply_kimi_settings_catalog({
+        "models": [{"model": "example", "display_name": "Kimi Example"}],
+        "default_model": "example",
+    }, "")
+    owner = "remote-kimi-queue"
+    model = "kimi/main"
+    assert frame._remote_api_new_chat_ui({"chat_id": owner, "model": model})[0] == 200
+    monkeypatch.setattr(frame, "_schedule_first_question_auto_title", lambda *_: None)
+    started = []
+
+    def start(chat_id, turn_idx, text, model, **_):
+        _chat, turns, _is_current = frame._chat_target_for_request(chat_id)
+        started.append((text, turns[turn_idx]["tool_settings"]["permission"]))
+
+    monkeypatch.setattr(frame, "_run_kimi_turn_worker", start)
+    assert frame._remote_api_tool_settings_set_ui({
+        "chat_id": owner, "settings": {"permission": "auto"},
+    })[0] == 200
+    assert frame._remote_api_message_ui({"chat_id": owner, "text": "first"})[0] == 200
+    wait_for_wx_main_loop(lambda: len(started) == 1, "first Kimi prompt")
+    frame.active_kimi_session_id = "session"
+    frame.active_kimi_turn_id = "turn"
+    frame.active_kimi_turn_active = True
+    frame._current_chat_state.update(kimi_session_id="session", kimi_turn_active=True)
+    frame._kimi_active_turns[owner] = {
+        "session_id": "session", "turn_id": "turn", "prompt_id": "prompt", "role": "active",
+    }
+    assert frame._remote_api_new_chat_ui({
+        "chat_id": "another-chat", "model": DEFAULT_CODEX_MODEL,
+    })[0] == 200
+
+    for question, permission in (("second", "manual"), ("third", "auto")):
+        assert frame._remote_api_tool_settings_set_ui({
+            "chat_id": owner, "settings": {"permission": permission},
+        })[0] == 200
+        assert frame._remote_api_message_ui({
+            "chat_id": owner, "text": question, "expected_native_turn_id": "prompt",
+        })[0] == 200
+
+    frame._flush_chat_state_save()
+    turns = frame.chat_store.load_chat(owner)["turns"]
+    assert [turn["request_status"] for turn in turns] == ["pending", "queued", "queued"]
+    assert started == [("first", "auto")]
