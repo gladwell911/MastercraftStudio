@@ -45,7 +45,7 @@ class ChatInformationMixin:
         if not isinstance(chat, dict):
             return None
         model = self._model_for_chat_selection(chat)
-        return (chat, model) if is_codex_model(model) or is_kimi_model(model) else None
+        return (chat, model) if is_codex_model(model) or is_kimi_model(model) or model == AGY_MODEL_ID else None
 
     def _information_subscriptions(self) -> ChatInformationSubscriptions:
         subscriptions = getattr(self, "_scoped_chat_information", None)
@@ -295,9 +295,9 @@ class ChatInformationMixin:
             if visible is not None and visible[1] == AGY_MODEL_ID:
                 chat_ids.add(str(visible[0].get("id") or ""))
             for owner_id in chat_ids:
-                owner_chat, _, _ = self._chat_target_for_request(owner_id)
-                if isinstance(owner_chat, dict) and self._model_for_chat_selection(owner_chat) == AGY_MODEL_ID:
-                    self._refresh_chat_information(owner_chat)
+                owner = self._chat_information_owner_for_id(owner_id)
+                if owner is not None and owner[1] == AGY_MODEL_ID:
+                    self._refresh_chat_information(owner[0])
 
         def read():
             self._call_after_if_alive(apply, read_agy_quota())
