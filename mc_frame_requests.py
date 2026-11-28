@@ -8,10 +8,14 @@ from agy_acp import AGY_MODEL_ID, AgyError
 from chat_client import is_openrouter_claude_model, read_openrouter_claude_attachments
 from chat_store import ChatStore
 from claudecode_client import DEFAULT_CLAUDECODE_MODEL, is_claudecode_model
-from codex_client import is_codex_model
+from codex_client import is_codex_model, normalize_codex_service_tier
 from kimi_server_client import is_kimi_model
 from mc_frame_presentation import _finite_timestamp
 from mc_frame_settings import DEFAULT_MODEL_ID, MODEL_IDS, REQUESTING_TEXT, STARTUP_DEFAULT_MODEL_ID
+from mc_frame_tool_settings import (
+    TOOL_SETTING_FIELDS, ToolSettingsUnavailable, effective_tool_settings, tool_for_route,
+    tool_settings_fallback_notice,
+)
 from openclaw_client import DEFAULT_OPENCLAW_SESSION_KEY, is_openclaw_model
 from pathlib import Path
 
@@ -439,9 +443,6 @@ class ChatRequestsMixin:
         if self._clear_pending_for(owner):
             return False
         target, turns, current = self._chat_target_for_request(owner)
-        if isinstance(target, dict) and target.get("model") == AGY_MODEL_ID:
-            self.SetStatusText("请新建 AGY 聊天以开始新的上下文")
-            return False
         store = getattr(self, "chat_store", None)
         if (not isinstance(target, dict) or store is None
                 or not callable(getattr(store, "begin_clear_operation", None))):
@@ -525,11 +526,12 @@ class ChatRequestsMixin:
             else:
                 self.SetStatusText("已清空上下文")
 
-    def _clear_context_and_start_new_chat(self, auto_resend_first: bool = False, *, request_id: str = "") -> bool:
+    def _clear_context_and_start_new_chat(self, auto_resend_first: bool = False, *, request_id: str = "",
+                                          respect_history: bool = True) -> bool:
         if getattr(self, "_closing", False) or not self.new_chat_button.IsEnabled():
             return False
         visible_history_id = str(getattr(self, "view_history_id", "") or "").strip()
-        if getattr(self, "view_mode", "") == "history" and visible_history_id:
+        if respect_history and getattr(self, "view_mode", "") == "history" and visible_history_id:
             current_ids = {str(self.active_chat_id or "").strip(), str(self.current_chat_id or "").strip()}
             current_ids.discard("")
             if visible_history_id not in current_ids:
@@ -593,6 +595,7 @@ class ChatRequestsMixin:
         self._pending_context_usage_by_turn = {}
         self._codex_early_context_usage_owner = {}
         self._current_chat_state["id"] = self.active_chat_id
+        self._clear_agy_chat_runtime(self._current_chat_state)
         self._current_chat_state["turns"] = self.active_session_turns
         self._current_chat_state["updated_at"] = now
         self._current_chat_state["openclaw_session_key"] = self.active_openclaw_session_key
@@ -606,6 +609,8 @@ class ChatRequestsMixin:
         self._current_chat_state["claudecode_session_id"] = self.active_claudecode_session_id
         self._current_chat_state["context_usage"] = None
         self._current_chat_state["execution_steps"] = []
+        if self._current_chat_state.get("model") == AGY_MODEL_ID:
+            self._refresh_chat_information(self._current_chat_state)
         if self._visible_clear_owner() == owner and not getattr(self, "_closing", False):
             self._answer_list_tail_notice = "以开启新会话"
             self._answer_list_tail_notice_chat_id = owner
@@ -627,6 +632,15 @@ class ChatRequestsMixin:
             target, turns, _is_current = self._chat_target_for_request(chat_id)
             if not isinstance(target, dict):
                 raise KeyError("CHAT_NOT_FOUND")
+            if target.get("model") == AGY_MODEL_ID:
+                summary = copy.deepcopy({key: value for key, value in target.items()
+                                         if key not in {"turns", "execution_steps"}})
+                return store.begin_clear_operation(
+                    chat_id, idempotency_key=request_id, pair_id=pair_id, pending_chat=summary,
+                    pending_turns=copy.deepcopy(turns) if _is_current or "turns" in target else None,
+                    expected_revision=ChatStore._clear_revision_value(summary.get("revision")),
+                    allow_new_owner=_is_current,
+                )
             store.upsert_chat(target)
             store.replace_turns(chat_id, turns)
         return store.begin_clear_operation(chat_id, idempotency_key=request_id, pair_id=pair_id)
@@ -684,7 +698,8 @@ class ChatRequestsMixin:
         snapshot = copy.deepcopy(persisted.get("snapshot"))
         if not isinstance(snapshot, dict) or payload != snapshot or not ChatStore._eligible_clear_payload(snapshot):
             return False
-        if owner not in {str(self.active_chat_id or "").strip(), str(self.current_chat_id or "").strip()}:
+        if (owner not in {str(self.active_chat_id or "").strip(), str(self.current_chat_id or "").strip()}
+                or (snapshot.get("model") == AGY_MODEL_ID and self._visible_clear_owner() != owner)):
             return self._submit_clear_snapshot_offscreen(persisted, snapshot)
         if store.claim_clear_resend_dispatch(op_id, chat_id=owner, revision=revision) is None:
             return False
@@ -697,10 +712,13 @@ class ChatRequestsMixin:
             self._clear_resend_operation_id = op_id
             self._clear_resend_revision = revision
             self._pending_input_attachments = []
+            settings_args = {}
+            if (snapshot.get("model") or self._current_chat_state.get("model")) == AGY_MODEL_ID:
+                settings_args["_tool_settings"] = self._clear_agy_resend_settings(self._current_chat_state, snapshot)
             ok, _message = self._submit_question(
                 str(snapshot.get("question") or "").strip() or str(snapshot.get("text") or "").strip(), source="local",
                 model=str(snapshot.get("model") or "") or None,
-                chat_id=owner,
+                chat_id=owner, **settings_args,
             )
             if ok:
                 target = self._current_chat_state if owner in {self.active_chat_id, self.current_chat_id} else self._find_archived_chat(owner)
@@ -726,6 +744,12 @@ class ChatRequestsMixin:
         if not ok:
             store.transition_clear_operation(op_id, "resend_blocked", failure_code="PROVIDER_REJECTED")
         return bool(ok)
+
+    def _clear_agy_resend_settings(self, chat, snapshot):
+        selected = self._saved_chat_tool_settings(chat, "agy") or snapshot.get("tool_settings")
+        if not selected:
+            return None
+        return effective_tool_settings("agy", self._tool_settings_options("agy", chat=chat), selected)
 
     def _submit_clear_snapshot_offscreen(self, operation: dict, snapshot: dict, *, preclaimed=False) -> bool:
         """Dispatch without changing the visible chat, selection, or draft."""
@@ -755,6 +779,8 @@ class ChatRequestsMixin:
         turn.update({"question": question, "answer_md": REQUESTING_TEXT, "model": model,
                      "attachments": attachments, "created_at": bindings.app.time.time(),
                      "clear_operation_id": op_id, "clear_revision": revision})
+        if model == AGY_MODEL_ID and (settings := self._clear_agy_resend_settings(target, snapshot)):
+            turn["tool_settings"] = settings
         turns = target.setdefault("turns", [])
         if not isinstance(turns, list):
             turns = []
@@ -771,7 +797,7 @@ class ChatRequestsMixin:
         self._mark_chat_turns_dirty(owner, turn_idx)
         self._defer_chat_state_save()
         worker_question = question
-        if attachments and not is_codex_model(model) and not is_kimi_model(model):
+        if attachments and model != AGY_MODEL_ID and not is_codex_model(model) and not is_kimi_model(model):
             context = self._build_cli_attachment_context(attachments)
             worker_question = f"{question}\n\n{context}".strip() if question else context
         try:
@@ -779,6 +805,10 @@ class ChatRequestsMixin:
                 self._start_codex_worker_for_turn(owner, turn_idx, question, model)
             elif is_kimi_model(model):
                 self._start_kimi_worker_for_turn(owner, turn_idx, question, model)
+            elif model == AGY_MODEL_ID:
+                self._start_agy_worker_for_turn(owner, turn_idx, question, model)
+                if turn_idx == 0:
+                    self._schedule_first_question_auto_title(owner, question)
             elif is_claudecode_model(model):
                 self._start_claudecode_worker_for_turn(
                     owner, turn_idx, worker_question,
@@ -932,13 +962,10 @@ class ChatRequestsMixin:
             return "unavailable"
         current_ids = {str(self.active_chat_id or "").strip(), str(self.current_chat_id or "").strip()}
         current_ids.discard("")
-        target, _, _ = self._chat_target_for_request(target_id)
-        if isinstance(target, dict) and target.get("model") == AGY_MODEL_ID:
-            return "unavailable"
         if target_id in current_ids:
             try:
                 cleared = self._clear_context_and_start_new_chat(
-                    auto_resend_first=auto_resend_first, request_id=request_id
+                    auto_resend_first=auto_resend_first, request_id=request_id, respect_history=False,
                 )
             except TypeError as exc:
                 if "unexpected keyword argument" not in str(exc):
@@ -985,12 +1012,15 @@ class ChatRequestsMixin:
         if self._visible_clear_owner() == chat_id:
             self._invalidate_answer_mouse_gesture()
         self._retire_kimi_chat_runtime(chat, str(chat.get("kimi_session_id") or "").strip())
+        self._clear_agy_chat_runtime(chat)
         self._clear_codex_context_usage_for_thread_change(chat)
         if chat.get("codex_thread_id"):
             for field in (*CODEX_STORAGE_FIELDS, *NATIVE_CHAT_FIELDS):
                 chat.pop(field, None)
         chat["id"] = str(chat.get("id") or chat_id or "").strip()
         chat["turns"] = []
+        if "turn_count" in chat:
+            chat["turn_count"] = 0
         chat["updated_at"] = updated_at
         chat["openclaw_session_key"] = DEFAULT_OPENCLAW_SESSION_KEY
         chat["openclaw_session_id"] = ""
@@ -1015,6 +1045,8 @@ class ChatRequestsMixin:
         chat["claudecode_session_id"] = ""
         chat["context_usage"] = None
         chat["execution_steps"] = []
+        if chat.get("model") == AGY_MODEL_ID:
+            self._refresh_chat_information(chat)
 
     def _prompt_and_create_named_chat(self) -> bool:
         if not self.new_chat_button.IsEnabled():
@@ -1035,11 +1067,35 @@ class ChatRequestsMixin:
     def _on_send_clicked(self, _):
         return self._request_question_submit(require_focus=False, show_empty_warning=True)
 
+    def _remote_submission_tool_settings(self, chat, route, turns=None):
+        tool = tool_for_route(route)
+        if tool not in TOOL_SETTING_FIELDS or tool_for_route((chat or {}).get("model")) != tool:
+            return None, ""
+        pending, _ = self._chat_tool_settings_selection(
+            chat, tool, route, turns, include_native_defaults=False,
+        )
+        if not pending:
+            return None, ""
+        options, error = self._remote_tool_settings_catalog(chat, tool)
+        if options is None:
+            if tool == "codex":
+                raise ToolSettingsUnavailable(f"{error or '正在读取工具目录'}，本次未发送，请稍后重试。")
+            raise ToolSettingsUnavailable(error or "正在读取工具目录，请稍后重试")
+        effective = effective_tool_settings(tool, options, pending)
+        if tool == "codex" and not effective["model"]:
+            raise ToolSettingsUnavailable("Codex 没有可用的默认模型，请选择模型或检查 Codex 配置。")
+        return effective, tool_settings_fallback_notice(tool, pending, effective)
+
+    def _publish_tool_settings_fallback(self, chat_id, message):
+        if message:
+            self._broadcast_remote_event({"type": "status", "chat_id": chat_id, "text": message})
+
     def _submit_archived_remote_question(self, chat: dict, question: str, model: str, *,
                                          client_send_id: str = "", attachments=None,
                                          attachment_scope: tuple = (), active: bool = False,
                                          prepared_attachments=None, source: str = "rc",
-                                         expected_kimi_prompt_id: str = "", prepared_chat=None) -> tuple[bool, str]:
+                                         expected_kimi_prompt_id: str = "", expected_codex_turn_id: str = "",
+                                         prepared_chat=None) -> tuple[bool, str | ToolSettingsUnavailable]:
         """Accept a remote turn for the resolved chat without changing the local draft."""
         owner_id = str((chat or {}).get("id") or "").strip()
         if self._clear_pending_for(owner_id):
@@ -1054,9 +1110,14 @@ class ChatRequestsMixin:
         if getattr(self, "_chat_store_enabled", False) and store is not None:
             if self._reconcile_clear_operation_for_owner(owner_id, surface_recovery=False) is not None:
                 return False, "Clear/resend recovery is still pending for this chat."
-            has_live_turns = active or ((source == "terminal" or attachments or chat.get("codex_terminal_thread")
-                                         or (is_kimi_model(resolved_model) and self._kimi_should_steer_turn(chat, active)))
-                                        and isinstance(chat.get("turns"), list))
+            has_live_turns = active or (
+                isinstance(chat.get("turns"), list) and (
+                    source == "terminal" or attachments or chat.get("codex_terminal_thread")
+                    or (is_kimi_model(resolved_model) and self._kimi_should_steer_turn(chat, active))
+                    or owner_id in self._chat_turn_dirty_from
+                    or any(turn.get("request_status") in {"pending", "running", "queued"} for turn in chat["turns"])
+                )
+            )
             loaded = prepared_chat
             if not has_live_turns and source != "terminal":
                 loaded = store.load_chat(owner_id, include_execution_steps=False)
@@ -1067,14 +1128,22 @@ class ChatRequestsMixin:
                 # summary-only metadata with this owner's complete durable state.
                 chat.clear()
                 chat.update(loaded)
-        if resolved_model == AGY_MODEL_ID:
-            try:
-                self._validate_agy_submission(chat)
-            except AgyError as exc:
-                return False, str(exc)
         turns = self.active_session_turns if active else chat.get("turns")
         if not isinstance(turns, list):
             turns = []
+        try:
+            settings, settings_notice = (self._remote_submission_tool_settings(chat, resolved_model, turns)
+                                         if source == "rc" else (None, ""))
+        except ToolSettingsUnavailable as exc:
+            return False, exc if is_codex_model(resolved_model) else str(exc)
+        agy_queued = False
+        if resolved_model == AGY_MODEL_ID:
+            try:
+                if settings:
+                    settings, agy_queued = self._agy_desktop_submission(chat, turns, settings)
+                self._validate_agy_submission(chat, queued=agy_queued)
+            except AgyError as exc:
+                return False, str(exc)
         chat["turns"] = turns
         previous_model = self._model_for_chat_selection(chat) or STARTUP_DEFAULT_MODEL_ID
         turn_idx = len(turns)
@@ -1086,10 +1155,18 @@ class ChatRequestsMixin:
             "question_origin": source,
             "client_send_id": client_send_id,
         }
+        if settings:
+            turn["tool_settings"] = settings
+        if is_codex_model(resolved_model) and (settings or self._codex_service_tier_for_chat(chat)):
+            turn["codex_service_tier"] = normalize_codex_service_tier(
+                settings.get("speed") if settings else self._codex_service_tier_for_chat(chat)
+            )
         if source == "terminal":
             turn["terminal_notification_pair"] = self._read_pair_id()
-        if expected_kimi_prompt_id:
+        if expected_kimi_prompt_id and not self._kimi_tool_turn_will_queue(settings or {}, turns):
             turn["kimi_expected_prompt_id"] = expected_kimi_prompt_id
+        if expected_codex_turn_id:
+            turn["codex_expected_turn_id"] = expected_codex_turn_id
         if attachments:
             turn["attachments"] = attachments
             turn["remote_attachment_source"] = list(attachment_scope[:2])
@@ -1103,9 +1180,13 @@ class ChatRequestsMixin:
             elif is_kimi_model(resolved_model):
                 started = self._start_kimi_worker_for_turn(owner_id, turn_idx, text, resolved_model)
             elif resolved_model == AGY_MODEL_ID:
-                started = self._start_agy_worker_for_turn(
-                    owner_id, turn_idx, text, resolved_model, prepared_attachments=prepared_attachments,
-                )
+                if agy_queued:
+                    turn["request_status"] = "queued"
+                    started = True
+                else:
+                    started = self._start_agy_worker_for_turn(
+                        owner_id, turn_idx, text, resolved_model, prepared_attachments=prepared_attachments,
+                    )
             elif is_claudecode_model(resolved_model):
                 started = self._start_claudecode_worker_for_turn(
                     owner_id, turn_idx, text, str(chat.get("claudecode_session_id") or ""), resolved_model
@@ -1140,6 +1221,7 @@ class ChatRequestsMixin:
         self._defer_chat_state_save()
         if turn_idx == 0:
             self._schedule_first_question_auto_title(owner_id, text)
+        self._publish_tool_settings_fallback(owner_id, settings_notice)
         return True, ""
 
     def _preflight_attachment_draft(self, raw_question, source, model, chat_id, client_send_id,
@@ -1201,13 +1283,15 @@ class ChatRequestsMixin:
         return True, ""
 
     def _submit_question(self, question: str, source: str = "local", model: str | None = None, chat_id: str = "", *,
-                         client_send_id: str = "", _verified_attachments=None, _tool_settings=None) -> tuple[bool, str]:
+                         client_send_id: str = "", expected_codex_turn_id: str = "",
+                         _verified_attachments=None, _tool_settings=None) -> tuple[bool, str | ToolSettingsUnavailable]:
         if getattr(self, "_closing", False):
             return False, "程序正在关闭"
         if self._clear_pending_for(chat_id or self._visible_clear_owner()):
             return False, "正在清空此聊天的上下文"
         automatic_clear_resend = bool(str(getattr(self, "_clear_resend_operation_id", "") or "").strip())
         tool_settings = _tool_settings
+        settings_notice = ""
         if tool_settings is None and source == "local" and model is None:
             tool_settings = self._pending_tool_settings()
         question_origin = "mc" if str(source or "").strip() == "local" else "rc"
@@ -1222,9 +1306,18 @@ class ChatRequestsMixin:
         if (candidate or {}).get("agy_workspace") and not model:
             model = AGY_MODEL_ID
         resolved_model = bindings.app.normalize_model_id(model or self._resolve_current_model() or "")
+        codex_command = is_codex_model(resolved_model) and not requested_attachments and self._parse_codex_local_command(q)
+        if tool_settings is None and source == "remote-ws" and not codex_command:
+            try:
+                tool_settings, settings_notice = self._remote_submission_tool_settings(candidate, resolved_model, candidate_turns)
+            except ToolSettingsUnavailable as exc:
+                return False, exc if is_codex_model(resolved_model) else str(exc)
         if (tool_settings and tool_settings.get("tool") == "agy"
                 and is_codex_model((candidate or {}).get("model"))):
-            return self._start_agy_handoff(candidate, candidate_turns, q, tool_settings, requested_attachments)
+            result = self._start_agy_handoff(candidate, candidate_turns, q, tool_settings, requested_attachments)
+            if result[0]:
+                self._record_desktop_tool_preferences(tool_settings, None)
+            return result
         agy_queued = False
         if resolved_model == AGY_MODEL_ID:
             try:
@@ -1271,7 +1364,7 @@ class ChatRequestsMixin:
             return False, f"以下附件无法读取，本次未发送，请移除或修复后重试：{failed_names}"
         if not q and not outgoing_attachments:
             return False, "请输入问题，输入框内容为空"
-        if tool_settings and (is_codex_model(resolved_model) or is_kimi_model(resolved_model)):
+        if source == "local" and tool_settings and (is_codex_model(resolved_model) or is_kimi_model(resolved_model)):
             parse_command = self._parse_codex_local_command if is_codex_model(resolved_model) else self._parse_kimi_local_command
             if outgoing_attachments or not parse_command(q):
                 if error := self._desktop_tool_settings_error(tool_settings):
@@ -1363,11 +1456,18 @@ class ChatRequestsMixin:
         self._current_chat_state.setdefault("title_source", "default")
         self._current_chat_state.setdefault("title_updated_at", bindings.app.time.time())
         self._current_chat_state.setdefault("title_revision", 1)
-        codex_service_tier = self._current_codex_service_tier() if is_codex_model(resolved_model) else ""
+        codex_service_tier = ""
         if is_codex_model(resolved_model):
-            self._current_chat_state["codex_service_tier"] = codex_service_tier
             if tool_settings is None:
+                codex_service_tier = (
+                    self._current_codex_service_tier() if source == "local"
+                    else self._codex_service_tier_for_chat(self._current_chat_state)
+                )
                 self._sync_codex_speed_combo_from_chat(self._current_chat_state)
+            else:
+                codex_service_tier = normalize_codex_service_tier(tool_settings.get("speed"))
+            if source == "local":
+                self._current_chat_state["codex_service_tier"] = codex_service_tier
         worker_question = q
         if (success_attachments and prepared_attachments is None
                 and not is_codex_model(resolved_model) and not is_kimi_model(resolved_model)):
@@ -1585,6 +1685,8 @@ class ChatRequestsMixin:
             turn["clear_revision"] = getattr(self, "_clear_resend_revision", None)
         if is_codex_model(resolved_model):
             turn["codex_service_tier"] = codex_service_tier
+            if expected_codex_turn_id:
+                turn["codex_expected_turn_id"] = expected_codex_turn_id
         if tool_settings and tool_settings["tool"] != "other":
             turn["tool_settings"] = tool_settings
         self.active_session_turns.append(turn)
@@ -1649,6 +1751,8 @@ class ChatRequestsMixin:
                 raise RuntimeError("Provider rejected submission")
         except Exception as exc:
             return rollback_rejected_start(turn_idx, exc)
+        if question_origin == "mc" and not automatic_clear_resend and tool_settings:
+            self._record_desktop_tool_preferences(tool_settings, self._current_chat_state)
         if turn_idx == 0:
             self._schedule_first_question_auto_title(chat_id or self.active_chat_id, display_question)
         if automatic_clear_resend:
@@ -1658,6 +1762,7 @@ class ChatRequestsMixin:
                 getattr(self, "_clear_resend_revision", None),
             )
         self._record_chat_activity(self._current_chat_state, turn["created_at"])
+        self._publish_tool_settings_fallback(chat_id or self.active_chat_id, settings_notice)
         return True, ""
 
     def _is_model_endpoint_unavailable_error(self, model: str, error_text: str) -> bool:
@@ -1911,7 +2016,6 @@ class ChatRequestsMixin:
                 focused_control.SetFocus()
             return False
 
-        previous_codex_service_tier = self._current_codex_service_tier()
         self.view_mode = "active"
         self.view_history_id = None
         self._pending_context_usage_by_turn = {}
@@ -1955,8 +2059,7 @@ class ChatRequestsMixin:
         self._current_chat_state["model"] = model
         self._write_active_codex_session_state_to_chat(self._current_chat_state)
         self._write_active_kimi_session_state_to_chat(self._current_chat_state)
-        if is_codex_model(model):
-            self._current_chat_state["codex_service_tier"] = previous_codex_service_tier
+        self._inherit_chat_tool_settings(self._current_chat_state)
         self._sync_codex_speed_combo_from_chat(self._current_chat_state)
         if is_openclaw_model(self.selected_model):
             self._openclaw_session_id_for_active_chat()

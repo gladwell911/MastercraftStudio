@@ -1147,7 +1147,8 @@ def test_worker_runtime_stale_steer_thread_missing_recovers_once():
                for item in messages)
 
 
-def test_worker_runtime_no_active_steer_falls_back_to_start_turn_items():
+@pytest.mark.parametrize("require_existing_turn", [False, True])
+def test_worker_runtime_expired_steer_respects_expected_turn(require_existing_turn):
     output = io.StringIO()
     created = []
     runtime = CodexWorkerRuntime(
@@ -1172,6 +1173,7 @@ def test_worker_runtime_no_active_steer_falls_back_to_start_turn_items():
                 "attachments": [],
                 "service_tier": "fast",
                 "should_steer": True,
+                "require_existing_turn": require_existing_turn,
                 "history_turns": [],
             },
         )
@@ -1179,6 +1181,11 @@ def test_worker_runtime_no_active_steer_falls_back_to_start_turn_items():
 
     messages = [decode_worker_line(line + "\n") for line in output.getvalue().splitlines()]
     assert created[0].steered_turns == [("thread-existing", "turn-active", [{"type": "text", "text": "继续"}])]
+    if require_existing_turn:
+        assert not created[0].started_turns
+        assert any(item["type"] == "error" for item in messages)
+        assert not any(item["type"] == "turn_started_ack" for item in messages)
+        return
     assert created[0].started_turns == [("thread-existing", [{"type": "text", "text": "继续"}], "fast")]
     assert created[0].operations == [("prepare", "c:/code/sj"), ("resume_thread", "thread-existing"),
                                       ("steer", "thread-existing"), ("start_turn", "thread-existing")]

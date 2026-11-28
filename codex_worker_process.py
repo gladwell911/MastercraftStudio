@@ -634,6 +634,11 @@ class CodexWorkerRuntime:
             should_steer = (bool(payload.get("should_steer")) and bool(thread_id)
                             and bool(str(payload.get("turn_id") or "").strip())
                             and hasattr(client, "steer_turn_items"))
+            require_existing_turn = bool(payload.get("require_existing_turn"))
+            if require_existing_turn and not should_steer:
+                raise RuntimeError("此 Codex 回合已结束或已更换。")
+            if shared is None and not should_steer and isinstance(client, CodexAppServerClient):
+                client.set_next_launch_model(settings.get("model") or "", settings.get("effort"))
             if exact_resume:
                 if not thread_id:
                     raise RuntimeError("缺少要继续的原生 Codex 线程。")
@@ -662,7 +667,7 @@ class CodexWorkerRuntime:
                     )
                     resumed = True
                 except Exception as exc:
-                    if shared is not None or exact_resume:
+                    if require_existing_turn or shared is not None or exact_resume:
                         raise
                     if not (self._is_thread_missing_error(exc) or self._is_rollout_missing_error(exc)):
                         raise
@@ -677,6 +682,8 @@ class CodexWorkerRuntime:
                     )
                     steered = True
                 except Exception as exc:
+                    if require_existing_turn:
+                        raise
                     if self._is_thread_missing_error(exc) or self._is_rollout_missing_error(exc):
                         if shared is not None or exact_resume:
                             raise

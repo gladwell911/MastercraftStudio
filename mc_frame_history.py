@@ -227,7 +227,7 @@ class ChatHistoryMixin:
         for field in (*AGY_CHAT_FIELDS, *NATIVE_CHAT_FIELDS, *NATIVE_USAGE_FIELDS, *CODEX_QUOTA_FIELDS, "codex_thread_id", "codex_account_id",
                       "codex_terminal_thread", "codex_terminal_host_id", *CODEX_STORAGE_FIELDS,
                       "kimi_session_id", "kimi_account_id", "kimi_verified_account_id",
-                      "kimi_information_generation"):
+                      "kimi_information_generation", "chat_tool_settings", "codex_service_tier"):
             if field in state:
                 slim[field] = copy.deepcopy(state[field])
         return slim
@@ -648,7 +648,8 @@ class ChatHistoryMixin:
                 current = self._current_chat_state if isinstance(self._current_chat_state, dict) else {}
                 merged = copy.deepcopy(summary)
                 merged.update(current)
-                for field in (*NATIVE_CHAT_FIELDS, *NATIVE_USAGE_FIELDS, *CODEX_QUOTA_FIELDS, "kimi_session_id"):
+                for field in (*NATIVE_CHAT_FIELDS, *NATIVE_USAGE_FIELDS, *CODEX_QUOTA_FIELDS, "kimi_session_id",
+                              "chat_tool_settings", "codex_service_tier"):
                     if field in summary:
                         merged[field] = copy.deepcopy(summary[field])
                 merged["id"] = self.active_chat_id
@@ -1051,7 +1052,62 @@ class ChatHistoryMixin:
             return 1
         return 0
 
-    def _generate_first_question_title(self, question: str) -> str:
+    @staticmethod
+    def _title_has_chinese(title: str) -> bool:
+        return bool(re.search(r"[\u3400-\u4dbf\u4e00-\u9fff\U00020000-\U000323af]", title))
+
+    def _needs_first_question_title(self, chat: dict, question: str = "") -> bool:
+        title = str(chat.get("title") or "").strip()
+        source = str(chat.get("title_source") or "").strip()
+        if chat.get("title_manual") or source == "manual":
+            return False
+        if source in {"", "default"} and self._is_default_chat_title(title):
+            return True
+        if chat.get("model") != AGY_MODEL_ID:
+            return False
+        if source == "native" or not title:
+            return True
+        if self._title_has_chinese(title):
+            return False
+        command_title = self._cd_command_title(question)
+        return not (source == "auto" and command_title and
+                    re.fullmatch(rf"{re.escape(command_title)}\d*", title))
+
+    def _backfill_agy_display_title(self, chat, turns=None) -> None:
+        if not chat or chat.get("model") != AGY_MODEL_ID or not self._needs_first_question_title(chat):
+            return
+        question = self._title_source_question(turns if turns is not None else chat.get("turns"))
+        if not question and chat.get("turn_count"):
+            try:
+                question = self.chat_store.load_first_question(chat["id"])
+            except (OSError, sqlite3.Error):
+                return
+        if question:
+            self._schedule_first_question_auto_title(chat["id"], question)
+
+    def _agy_first_question_title_scope(self, chat):
+        owner = chat["id"]
+        if self._clear_pending_for(owner):
+            return None
+        turns = self.active_session_turns if chat is self._current_chat_state else chat.get("turns")
+        try:
+            if isinstance(turns, list):
+                first = next((turn for turn in turns if isinstance(turn, dict)
+                              and str(turn.get("question") or "").strip()), {})
+            else:
+                first = self.chat_store.load_first_question_identity(owner)
+            operation = self.chat_store.get_clear_reconciliation_authority(owner).get("clear_operation") or {}
+        except (OSError, sqlite3.Error):
+            return None
+        question = str(first.get("question") or "").strip()
+        if not question:
+            return None
+        identity = first.get("_provider_request_id") or first.get("canonical_turn_id") or (
+            first.get("question_order"), first.get("created_at"),
+        )
+        return operation.get("revision", 0), identity, question
+
+    def _generate_first_question_title(self, question: str, *, require_chinese: bool = False) -> str:
         prompt = str(question or "").strip()
         if not prompt:
             return ""
@@ -1069,11 +1125,13 @@ class ChatHistoryMixin:
                 compact = self._compact_first_question_title(title, 12)
                 if re.search(r"(?:是一个|是一种|是指|指的是)", compact):
                     compact = self._compact_first_question_title(prompt, 12)
-                return compact or title
+                result = compact or title
+                if not require_chinese or self._title_has_chinese(result):
+                    return result
         return ""
 
     def _apply_generated_first_question_title(
-        self, chat_id: str, question: str, title: str, expected_title_revision: int
+        self, chat_id: str, question: str, title: str, expected_title_revision: int, *, agy_scope=None
     ) -> None:
         resolved_chat_id = str(chat_id or "").strip()
         if not resolved_chat_id or not title:
@@ -1091,17 +1149,15 @@ class ChatHistoryMixin:
             return
         if current_revision != expected_revision:
             return
-        if bool(chat.get("title_manual")) or str(chat.get("title_source") or "").strip() == "manual":
+        if not self._needs_first_question_title(chat, question):
             return
-        current_title = str(chat.get("title") or "").strip()
-        current_source = str(chat.get("title_source") or "").strip()
-        if not self._is_default_chat_title(current_title) or current_source not in {"", "default"}:
-            return
+        if chat.get("model") == AGY_MODEL_ID:
+            if agy_scope is None or self._agy_first_question_title_scope(chat) != agy_scope:
+                return
         if not self._compact_first_question_title(question, 120):
             return
         title_fields = (
             "title", "title_manual", "title_source", "title_updated_at", "title_revision",
-            "first_question_auto_title_scheduled",
         )
         missing = object()
         before_title = {key: chat.get(key, missing) for key in title_fields}
@@ -1115,7 +1171,6 @@ class ChatHistoryMixin:
                     chat.pop(key, None)
                 else:
                     chat[key] = value
-            chat["first_question_auto_title_scheduled"] = False
 
         try:
             if (
@@ -1125,7 +1180,8 @@ class ChatHistoryMixin:
             ):
                 raise RuntimeError("Generated title cannot be durably committed")
             store.upsert_chat(persisted)
-            committed = store.load_chat(resolved_chat_id, include_execution_steps=False)
+            committed = (store.load_chat_summary(resolved_chat_id) if agy_scope is not None
+                         else store.load_chat(resolved_chat_id, include_execution_steps=False))
             if (
                 not isinstance(committed, dict)
                 or str(committed.get("id") or "").strip() != resolved_chat_id
@@ -1142,8 +1198,11 @@ class ChatHistoryMixin:
             except Exception:
                 pass
             return
-        self._upsert_history_row(resolved_chat_id)
-        self._push_remote_history_changed(resolved_chat_id)
+        self._upsert_history_row(resolved_chat_id, allow_reorder=False)
+        if chat.get("agy_session_id"):
+            self._push_remote_title_changed(chat)
+        else:
+            self._push_remote_history_changed(resolved_chat_id)
 
     def _schedule_first_question_auto_title(self, chat_id: str, question: str) -> None:
         resolved_chat_id = str(chat_id or self.active_chat_id or self.current_chat_id or "").strip()
@@ -1156,48 +1215,40 @@ class ChatHistoryMixin:
             chat = self._find_archived_chat(resolved_chat_id)
         if not isinstance(chat, dict):
             return
-        if bool(chat.get("title_manual")) or str(chat.get("title_source") or "").strip() == "manual":
+        if not self._needs_first_question_title(chat, normalized_question):
             return
-        if not self._is_default_chat_title(str(chat.get("title") or "")):
+        is_agy = chat.get("model") == AGY_MODEL_ID
+        scope = self._agy_first_question_title_scope(chat) if is_agy else None
+        if is_agy and (scope is None or scope[2] != normalized_question):
             return
+        job = (resolved_chat_id, scope) if is_agy else resolved_chat_id
+        title_scope = {"agy_scope": scope} if is_agy else {}
         expected_title_revision = int(chat.get("title_revision") or 0)
-        if chat.get("model") == AGY_MODEL_ID:
-            title = self._compact_first_question_title(normalized_question, 18)
-            if title:
-                self._apply_generated_first_question_title(
-                    resolved_chat_id, normalized_question, title, expected_title_revision
-                )
-            return
         command_title = self._cd_command_title(normalized_question)
         if command_title:
             self._apply_generated_first_question_title(
                 resolved_chat_id,
                 normalized_question,
                 command_title,
-                expected_title_revision,
+                expected_title_revision, **title_scope,
             )
             return
-        if chat.get("first_question_auto_title_scheduled"):
+        if job in self._first_question_title_jobs:
             return
-        chat["first_question_auto_title_scheduled"] = True
+        self._first_question_title_jobs.add(job)
 
-        def _reset_schedule() -> None:
-            target = self._current_chat_state if resolved_chat_id in {self.active_chat_id, self.current_chat_id} else self._find_archived_chat(resolved_chat_id)
-            if isinstance(target, dict) and int(target.get("title_revision") or 0) == expected_title_revision:
-                target["first_question_auto_title_scheduled"] = False
+        def _finish(title: str) -> None:
+            self._first_question_title_jobs.discard(job)
+            self._apply_generated_first_question_title(
+                resolved_chat_id, normalized_question, title, expected_title_revision, **title_scope,
+            )
 
         def _worker() -> None:
-            title = self._generate_first_question_title(normalized_question)
-            if not title:
-                bindings.app.wx_call_after_if_alive(_reset_schedule)
-                return
-            bindings.app.wx_call_after_if_alive(
-                self._apply_generated_first_question_title,
-                resolved_chat_id,
-                normalized_question,
-                title,
-                expected_title_revision,
-            )
+            if is_agy:
+                title = self._generate_first_question_title(normalized_question, require_chinese=True)
+            else:
+                title = self._generate_first_question_title(normalized_question)
+            bindings.app.wx_call_after_if_alive(_finish, title)
 
         bindings.app.threading.Thread(target=_worker, daemon=True).start()
 
@@ -1614,7 +1665,7 @@ class ChatHistoryMixin:
             ),
         }
         archived["turns"] = turns_snapshot
-        for field in ("kimi_interaction_errors", "kimi_interaction_error"):
+        for field in ("kimi_interaction_errors", "kimi_interaction_error", "chat_tool_settings"):
             if field in self._current_chat_state:
                 archived[field] = copy.deepcopy(self._current_chat_state[field])
         for field in (*AGY_CHAT_FIELDS, *NATIVE_CHAT_FIELDS, *NATIVE_USAGE_FIELDS, *CODEX_QUOTA_FIELDS, "codex_account_id", "codex_context_generation",
@@ -2228,10 +2279,6 @@ class ChatHistoryMixin:
         if self._native_history_reference(c):
             native_delete = m.Append(wx.ID_ANY, "删除原始会话")
             m.Bind(wx.EVT_MENU, lambda _event: self._history_delete_native(target_id), native_delete)
-        if c.get("agy_session_id") and c.get("native_title"):
-            native_title = m.Append(wx.ID_ANY, "查看 AGY 原生标题")
-            m.Bind(wx.EVT_MENU, lambda _event: wx.MessageBox(
-                str(c["native_title"]), "AGY 原生标题", wx.OK, self), native_title)
         if command := c.get("native_open_command"):
             copy_command = m.Append(wx.ID_ANY, "复制原生 Codex 打开命令")
             m.Bind(wx.EVT_MENU, lambda _event: self._copy_native_open_command(command), copy_command)

@@ -1015,7 +1015,8 @@ class AnswersMixin:
                     self._record_received_attachment(target_turns[turn_idx], attachment)
                 self._refresh_context_usage_after_done(target_chat, target_turns, turn_idx, used_model)
             self._active_request_count = 0
-            if chat_id and chat_id not in {self.active_chat_id, self.current_chat_id, ""} and isinstance(target_chat, dict):
+            if (used_model != AGY_MODEL_ID and chat_id and chat_id not in {self.active_chat_id, self.current_chat_id}
+                    and isinstance(target_chat, dict)):
                 title = self._summarize_last_turn_locally(target_turns)
                 if title and not target_chat.get("title_manual"):
                     target_chat["title"] = title
@@ -1479,6 +1480,7 @@ class AnswersMixin:
             "tool_route": self._tool_route,
             "tool_settings": self._pending_tool_settings(),
             "restored_tool_settings": dict(self._restored_tool_settings),
+            "restored_tool_settings_fallback": self._restored_tool_settings_fallback,
             "unavailable_tool_settings": set(self._unavailable_tool_settings),
             "answer_strings": list(self.answer_list.GetStrings()),
             "answer_meta": copy.deepcopy(self.answer_meta),
@@ -1516,6 +1518,7 @@ class AnswersMixin:
         self._refresh_tool_setting_choices(snapshot["tool_settings"])
         self._codex_settings_explicit = snapshot["tool_settings"].get("explicit", False)
         self._restored_tool_settings = snapshot["restored_tool_settings"]
+        self._restored_tool_settings_fallback = snapshot["restored_tool_settings_fallback"]
         self._unavailable_tool_settings = snapshot["unavailable_tool_settings"]
         self.answer_meta = snapshot["answer_meta"]
         self.answer_list.Set(snapshot["answer_strings"])

@@ -1,7 +1,9 @@
 import asyncio
 import base64
 import json
+import sqlite3
 import sys
+import time
 import threading
 from types import SimpleNamespace
 from urllib.request import Request, urlopen
@@ -33,6 +35,12 @@ def update(kind, **facts):
     print(json.dumps({"method": "session/update", "params": {"sessionId": session,
           "update": {"sessionUpdate": kind, **facts}}}), flush=True)
 
+options = [
+    {"id": "model", "category": "model", "type": "select", "currentValue": "gemini-4-neon",
+     "options": [{"value": "gemini-4-neon", "name": "Neon"}]},
+    {"id": "mode", "category": "mode", "type": "select", "currentValue": "auto",
+     "options": [{"value": "auto", "name": "Automatic"}, {"value": "plan", "name": "Plan"}]},
+]
 session = uuid.uuid4().hex
 for line in sys.stdin:
     request = json.loads(line)
@@ -45,7 +53,13 @@ for line in sys.stdin:
             "promptCapabilities": capabilities, "sessionCapabilities": {"resume": {}}}}
     elif method in {"session/new", "session/resume"}:
         session = params.get("sessionId", session)
-        result = {"sessionId": session}
+        result = {"sessionId": session, "configOptions": options}
+    elif method == "session/set_config_option":
+        option = next(option for option in options if option["id"] == params["configId"])
+        option["currentValue"] = params["value"]
+        if option["id"] == "mode":
+            Path("last-mode").write_text(params["value"], encoding="utf-8")
+        result = {"configOptions": options}
     elif method == "session/prompt":
         assert params["sessionId"] == session
         with open("prompts.jsonl", "a", encoding="utf-8") as log:
@@ -54,6 +68,7 @@ for line in sys.stdin:
             update("agent_thought_chunk", content={"type": "text", "text": "public reasoning fragment"})
             update("plan", entries=[{"content": "继续执行", "status": "in_progress"}])
             update("tool_call", toolCallId="run-a", title="Run command", status="in_progress")
+            update("usage_update", used=145, size=2048)
             while not Path("finish-execution").exists():
                 time.sleep(0.01)
             for _ in range(30):
@@ -70,6 +85,14 @@ for line in sys.stdin:
                    content=[{"type": "diff", "path": "notes.txt", "oldText": "old\\n", "newText": "new\\n"}])
             for chunk in ("  正文𠀋\\r\\n", "内容🧪\\n" * 2100, "\\r\\nT06_END  "):
                 update("agent_message_chunk", content={"type": "text", "text": chunk})
+        elif params["prompt"][0].get("text") == "usage authority probe":
+            while not Path("emit-authority-probe").exists():
+                time.sleep(0.01)
+            update("usage_update", used=145, size=2048)
+            update("tool_call", toolCallId="first-and-only-tool", title="Authority probe", status="in_progress")
+            update("agent_message_chunk", content={"type": "text", "text": "Streaming during the usage read failure"})
+            while not Path("finish-authority-probe").exists():
+                time.sleep(0.01)
         else:
             update("agent_message_chunk", content={"type": "text", "text": "Received"})
         result = {"stopReason": "end_turn"}
@@ -78,6 +101,8 @@ for line in sys.stdin:
                                "cachedWriteTokens": 0, "thoughtTokens": 9, "totalTokens": 120}
         elif params["prompt"][0].get("text") == "usage second turn":
             result["usage"] = {"cachedReadTokens": 0, "totalTokens": 17}
+        elif params["prompt"][0].get("text") == "usage authority probe":
+            result["usage"] = {"totalTokens": 120}
     print(json.dumps({"id": request_id, "result": result}), flush=True)
 """, encoding="utf-8")
     monkeypatch.setenv("MC_AGY_EXECUTABLE", sys._base_executable)
@@ -94,15 +119,15 @@ def test_agy_chat_information_reads_and_reopens_provider_usage(
 ):
     import mc_frame_chat_information
 
-    monkeypatch.setattr(mc_frame_chat_information, "read_agy_quota", lambda: ("未登录", {}, 0))
-    (tmp_path / "finish-execution").touch()
+    monkeypatch.setattr(mc_frame_chat_information, "read_agy_quota", lambda: ("未登录", {}, time.monotonic()))
     status, first = frame._remote_api_new_chat({"model": "agy/main", "agy_workspace": str(tmp_path)})
     assert status == 200, first
     assert frame._switch_current_chat(first["chat_id"])
+    publications = []
+    monkeypatch.setattr(frame, "_publish_remote_nats_event", publications.append)
+    assert frame.answer_list.GetString(0) == "累计暂无"
     frame.input_edit.ChangeValue("execution probe")
     assert frame._on_send_clicked(None)
-    wait_for_wx(lambda: any(turn.get("request_status") == "done" for turn in frame.active_session_turns),
-                "settled AGY turn")
 
     def open_information():
         event = wx.CommandEvent(wx.EVT_MENU.typeId, int(frame._chat_information_menu_id))
@@ -111,20 +136,35 @@ def test_agy_chat_information_reads_and_reopens_provider_usage(
         return frame._chat_information_dialog
 
     expected = [
-        "当前上下文：145 / 2,048 token",
+        "当前上下文：已用 7.1%（145 / 2048 token）",
         "会话累计 token：120",
-        "当前缓存命中：43 token",
-        "累计缓存命中：43 token",
+        "当前缓存命中：47.8%（43 token）",
+        "累计缓存命中：47.8%（43 token）",
     ]
     dialog = open_information()
-    assert list(dialog.information_list.GetStrings())[:4] == expected
+    wait_for_wx(lambda: dialog.information_list.GetString(0) == expected[0], "live AGY context")
+    assert dialog.information_list.GetString(1) == "会话累计 token：暂不可用"
+    dialog.Close()
+    wx_app.Yield()
+    (tmp_path / "finish-execution").touch()
+    wait_for_wx(lambda: any(turn.get("request_status") == "done" for turn in frame.active_session_turns),
+                "settled AGY turn")
+    assert frame.answer_list.GetString(0) == "累计 120"
+    assert any(event.get("type") == "chat_session_usage" and event["chat_id"] == first["chat_id"]
+               and event["session_usage"]["tokens"] == 120 for event in publications)
+    dialog = open_information()
+    rows = list(dialog.information_list.GetStrings())
+    assert rows[:4] == expected
+    assert [row.split("：")[0] for row in rows[4:]] == [
+        "Gemini 周限额", "Gemini 5 小时限额", "Claude 和 GPT 共用周限额", "Claude 和 GPT 共用 5 小时限额",
+    ]
     dialog.Close()
     wx_app.Yield()
     frame.input_edit.ChangeValue("usage second turn")
     assert frame._on_send_clicked(None)
     wait_for_wx(lambda: len(frame.active_session_turns) == 2
                 and frame.active_session_turns[1].get("request_status") == "done", "second settled AGY turn")
-    expected[1:3] = ["会话累计 token：137", "当前缓存命中：0 token"]
+    expected[1:] = ["会话累计 token：137", "当前缓存命中：0 token", "累计缓存命中：完整累计暂不可用（已记录 43 token）"]
     frame.active_session_turns.append({"model": "system", "question": "载入文件夹", "request_status": "done"})
     frame._mark_chat_turns_dirty(start_index=2)
     status, second = frame._remote_api_new_chat({"model": "agy/main", "agy_workspace": str(tmp_path)})
@@ -140,6 +180,31 @@ def test_agy_chat_information_reads_and_reopens_provider_usage(
     frame._flush_chat_state_save()
     archived = frame._find_archived_chat(first["chat_id"])
     archived.pop("turns", None)
+    started = threading.Event()
+    release = threading.Event()
+    read_usage = frame.chat_store.load_agy_usage_turns
+
+    def slow_usage_read(chat_id):
+        assert threading.current_thread() is not threading.main_thread()
+        started.set()
+        release.wait(5)
+        return read_usage(chat_id)
+
+    monkeypatch.setattr(frame.chat_store, "load_agy_usage_turns", slow_usage_read)
+    try:
+        publications.clear()
+        status, response = frame._remote_api_history_read_ui({"chat_id": first["chat_id"], "limit": 1})
+        assert status == 200
+        assert len(response["chat"]["turns"]) == 1
+        assert started.wait(2)
+        assert response["chat"]["session_usage"]["tokens"] is None
+        release.set()
+        wait_for_wx(lambda: any(event.get("type") == "chat_session_usage"
+                               and event["chat_id"] == first["chat_id"]
+                               and event["session_usage"]["tokens"] == 137 for event in publications),
+                    "exact cumulative total asynchronously from the cold archive")
+    finally:
+        release.set()
     assert frame._show_history_chat(first["chat_id"])
     dialog = open_information()
     assert list(dialog.information_list.GetStrings())[:4] == expected
@@ -147,12 +212,13 @@ def test_agy_chat_information_reads_and_reopens_provider_usage(
     wx_app.Yield()
 
 
-def test_agy_quota_late_result_cannot_replace_other_chat_or_steal_focus(
+def test_agy_quota_late_result_cannot_replace_another_source_or_steal_focus(
     frame, tmp_path, wx_app, wait_for_wx, agy_attachment_runtime, monkeypatch,
 ):
-    import time
     import mc_frame_chat_information
 
+    source = SimpleNamespace(pair="default")
+    monkeypatch.setattr(frame, "_read_pair_id", lambda: source.pair)
     first_started = threading.Event()
     first_ready = threading.Event()
     first_finished = threading.Event()
@@ -162,30 +228,32 @@ def test_agy_quota_late_result_cannot_replace_other_chat_or_steal_focus(
             first_started.set()
             first_ready.wait(5)
             first_finished.set()
-            return "", {"周限额": ("93%", None)}, time.monotonic()
+            return "", {"Gemini 周限额": ("93%", None)}, time.monotonic()
         return "未登录", {}, time.monotonic()
 
     monkeypatch.setattr(mc_frame_chat_information, "read_agy_quota", read_quota)
+    monkeypatch.setattr(mc_frame_chat_information, "read_agy_quota_account", lambda: "same-login")
     frame.Show()
     status, first = frame._remote_api_new_chat({"model": "agy/main", "agy_workspace": str(tmp_path)})
     assert status == 200, first
     assert frame._show_chat_information()
     first_dialog = frame._chat_information_dialog
-    assert first_started.wait(2)
+    wait_for_wx(first_started.is_set, "starting first account quota")
     first_dialog.Close()
     wx_app.Yield()
+    source.pair = "laptop"
     status, second = frame._remote_api_new_chat({"model": "agy/main", "agy_workspace": str(tmp_path)})
     assert status == 200, second
     assert frame._show_chat_information()
     dialog = frame._chat_information_dialog
     dialog.information_list.SetSelection(3)
-    wait_for_wx(lambda: "周限额：未登录" in dialog.information_list.GetStrings(), "new account status")
+    wait_for_wx(lambda: "Gemini 周限额：未登录" in dialog.information_list.GetStrings(), "new account status")
     assert dialog.information_list.GetSelection() == 3
     assert wx.Window.FindFocus() == dialog.information_list
     first_ready.set()
     assert first_finished.wait(2)
     wx_app.Yield()
-    assert "周限额：未登录" in dialog.information_list.GetStrings()
+    assert "Gemini 周限额：未登录" in dialog.information_list.GetStrings()
     dialog.Close()
     wx_app.Yield()
 
@@ -205,34 +273,39 @@ def test_agy_quota_timer_keeps_recent_observation_then_shows_expiry_and_refreshe
     def read_quota():
         if not first_read.is_set():
             first_read.set()
-            return "", {"周限额": ("93%", None)}, clock.now
+            return "", {"Gemini 周限额": ("93%", None)}, clock.now
         refresh_started.set()
         refresh_ready.wait(5)
-        return "", {"周限额": ("94%", None)}, clock.now
+        return "", {"Gemini 周限额": ("94%", None)}, clock.now
 
     monkeypatch.setattr(mc_frame_chat_information, "read_agy_quota", read_quota)
+    monkeypatch.setattr(mc_frame_chat_information, "read_agy_quota_account", lambda: "same-login")
     frame.Show()
     status, created = frame._remote_api_new_chat({"model": "agy/main", "agy_workspace": str(tmp_path)})
     assert status == 200, created
+    frame._request_agy_quota(frame._current_chat_state)
+    wait_for_wx_main_loop(first_read.is_set, "starting first account quota")
     assert frame._show_chat_information()
     dialog = frame._chat_information_dialog
     rows = dialog.information_list.GetStrings
     try:
-        wait_for_wx_main_loop(lambda: "周限额：剩余 93%，重置时间暂不可用" in rows(), "first account quota")
+        wait_for_wx_main_loop(lambda: "Gemini 周限额：剩余 93%，重置时间暂不可用" in rows(), "first account quota")
         dialog.information_list.SetFocus()
         assert wx.Window.FindFocus() == dialog.information_list
         dialog.information_list.SetSelection(5)
         previous = list(rows())
         dialog.refresh_timer.StartOnce(20)
-        wait_for_wx_main_loop(refresh_started.is_set, "periodic AGY quota query")
+        wait_for_wx_main_loop(lambda: not dialog.refresh_timer.IsRunning(), "fresh cache check")
+        assert not refresh_started.is_set()
         assert list(rows()) == previous
-        clock.now += 61
-        dialog.context_timer.StartOnce(20)
-        wait_for_wx_main_loop(lambda: "周限额：已过期" in rows(), "expired observation during query")
+        clock.now += 60
+        dialog.refresh_timer.StartOnce(20)
+        wait_for_wx_main_loop(refresh_started.is_set, "periodic AGY quota query")
+        assert "Gemini 周限额：已过期" in rows()
         assert dialog.information_list.GetSelection() == 5
         assert wx.Window.FindFocus() == dialog.information_list
         refresh_ready.set()
-        wait_for_wx_main_loop(lambda: "周限额：剩余 94%，重置时间暂不可用" in rows(), "refreshed account quota")
+        wait_for_wx_main_loop(lambda: "Gemini 周限额：剩余 94%，重置时间暂不可用" in rows(), "refreshed account quota")
         assert dialog.information_list.GetSelection() == 5
         assert wx.Window.FindFocus() == dialog.information_list
     finally:
@@ -293,8 +366,9 @@ def test_agy_desktop_file_picker_preserves_input_on_missing_capability(
     ]
 
 
+@pytest.mark.parametrize("queue_after_settings_change", [False, True])
 def test_agy_rc_attachment_confirmation_and_message_retry_submit_once(
-    frame, tmp_path, wait_for_wx, agy_attachment_runtime,
+    frame, tmp_path, wait_for_wx, wait_for_wx_main_loop, agy_attachment_runtime, queue_after_settings_change,
 ):
     status, chat = frame._remote_api_new_chat({"model": "agy/main", "agy_workspace": str(tmp_path)})
     assert status == 200, chat
@@ -342,6 +416,15 @@ def test_agy_rc_attachment_confirmation_and_message_retry_submit_once(
     epoch = hello["epoch"]
     http_service.start()
     try:
+        if queue_after_settings_change:
+            assert rpc("message", text="execution probe")[0] == 200
+            wait_for_wx(agy_attachment_runtime.is_file, "running AGY prompt")
+            status, settings = frame._remote_api_tool_settings_get_ui({"chat_id": owner})
+            assert (status, settings["settings"]["mode"]) == (200, "auto")
+            status, settings = frame._remote_api_tool_settings_set_ui({
+                "chat_id": owner, "settings": {"mode": "plan"},
+            })
+            assert (status, settings["settings"]["mode"]) == (200, "plan")
         file_ids = []
         for ordinal, (name, data) in enumerate((("picture.png", PNG), ("note.txt", b"RC_RESOURCE_58E9"))):
             status, upload = rpc(
@@ -360,20 +443,72 @@ def test_agy_rc_attachment_confirmation_and_message_retry_submit_once(
         status, reply = rpc("message", **request)
         assert status == 200, reply
         assert rpc("message", **request)[0] == 200
-        wait_for_wx(lambda: agy_attachment_runtime.is_file(), "AGY attachment prompt")
-        wait_for_wx(lambda: frame._chat_target_for_request(owner)[1][0]["request_status"] == "done",
-                    "completed AGY reply")
+        if queue_after_settings_change:
+            assert len(agy_attachment_runtime.read_text(encoding="utf-8").splitlines()) == 1
+            assert not (tmp_path / "last-mode").exists()
+            assert frame._remote_api_tool_settings_set_ui({
+                "chat_id": owner, "settings": {"mode": "auto"},
+            })[0] == 200
+            (tmp_path / "finish-execution").touch()
+        wait_for_wx_main_loop(
+            lambda: frame._chat_target_for_request(owner)[1][-1]["request_status"] == "done",
+            "completed AGY attachment reply",
+        )
         frame._flush_chat_state_save()
-        wait_for_wx(lambda: frame.chat_store.load_chat(owner)["turns"][0]["request_status"] == "done",
-                    "persisted AGY reply")
-        assert frame.chat_store.count_turns(owner) == 1
+        expected_count = 2 if queue_after_settings_change else 1
+        assert frame.chat_store.count_turns(owner) == expected_count
         lines = agy_attachment_runtime.read_text(encoding="utf-8").splitlines()
-        assert len(lines) == 1
-        _, image, resource = json.loads(lines[0])
+        assert len(lines) == expected_count
+        if queue_after_settings_change:
+            assert (tmp_path / "last-mode").read_text(encoding="utf-8") == "plan"
+        _, image, resource = json.loads(lines[-1])
         assert image["type"] == "image" and base64.b64decode(image["data"]) == PNG
         assert resource["type"] == "resource" and resource["resource"]["text"] == "RC_RESOURCE_58E9"
     finally:
         http_service.stop()
+
+
+def test_agy_usage_authority_read_failure_preserves_streaming_answer_and_tool_step(
+    frame, tmp_path, wait_for_wx, agy_attachment_runtime, monkeypatch, capsys,
+):
+    status, chat = frame._remote_api_new_chat({"model": "agy/main", "agy_workspace": str(tmp_path)})
+    assert status == 200, chat
+    owner = chat["chat_id"]
+    publications = []
+    monkeypatch.setattr(frame, "_publish_remote_nats_event", publications.append)
+    frame.input_edit.ChangeValue("usage authority probe")
+    assert frame._on_send_clicked(None)
+
+    original = frame.chat_store.get_clear_reconciliation_authority
+    fault_reads = []
+
+    def fault(chat_id):
+        if chat_id == owner:
+            fault_reads.append(chat_id)
+            raise sqlite3.OperationalError("temporary authority read failure")
+        return original(chat_id)
+
+    def visible_tool():
+        frame._flush_chat_state_save()
+        status, body = frame._remote_api_execution_page_ui({"chat_id": owner}, secret="usage-authority-test")
+        return status == 200 and any(row["list_text"] == "执行中：Authority probe" for row in body["rows"])
+
+    with monkeypatch.context() as failing:
+        failing.setattr(frame.chat_store, "get_clear_reconciliation_authority", fault)
+        (tmp_path / "emit-authority-probe").touch()
+        wait_for_wx(visible_tool, "tool step delivered while usage authorization is unavailable")
+        wait_for_wx(lambda: any("Streaming during the usage read failure" in row
+                               for row in frame.answer_list.GetStrings()), "streaming answer delivered")
+        assert fault_reads
+        assert not any(event.get("type") == "chat_session_usage" for event in publications)
+        assert "temporary authority read failure" not in capsys.readouterr().err
+
+    (tmp_path / "finish-authority-probe").touch()
+    wait_for_wx(lambda: any(event.get("type") == "chat_session_usage" and event["chat_id"] == owner
+                           and event["session_usage"]["tokens"] == 120 for event in publications),
+                "later authorized usage publication")
+    assert frame.answer_list.GetString(0) == "累计 120"
+    assert visible_tool()
 
 
 def test_agy_native_process_rows_and_paged_literal_answer(

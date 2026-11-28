@@ -1,5 +1,7 @@
 # 文档索引
 
+2026-11-29 的本地源码集成候选提供 [AGY 跨端聊天信息与统一工具设置](handoff.md#2026-11-29-agy-跨端与统一工具设置)。桌面和手机入口见 [远程控制](remote-control.md#agy-聊天信息与待发送设置)。
+
 2026-11-26 的专项集成分支已构建 MC 与 RC 三家 CLI 共享会话的本机候选。共享入口、身份和边界见 [远程控制](remote-control.md#三家-cli-共享会话)，同批验收状态见 [当前交接](handoff.md#2026-11-26-三家-cli-共享会话)。
 
 截至 2026-11-23，源码已完成聊天切换、Alt+A 后台清空、语音尾段和分阶段退出的交互改进。Kimi 2.6.3 已通过源码和隔离冻结包验证，重新登录后在日常桌面 MC 实测收到一次回复。争渡导航修复的日常部署和实体复听待验收。各版本验证边界见 [当前交接](handoff.md)。
@@ -63,9 +65,7 @@
 - 已读游标按 pair/chat/generation 单调合并；首次成功非空回答的 answer_seq 独立于活动时间、列表位置和执行序列。清空才更换 read generation；自动定位不确认已读。`mark_chat_read`、`chat_read_state` 和 `chat_read_changed` 合同见 RC 的 `docs/current/remote-control.md`，复跑见其 `testing.md`。
 - 每台 MC 的 `remote_machine.json` 保存本机 pair/domain/token；显式 pair 环境变量优先，其后已知计算机名 `emperorComputer`→`default`、`emperorLaptop`→`laptop`，未知名回退持久值/default。地址与 token 的显式环境值优先，笔记本没有台式机凭据回退。2026-11-21 起增加 OneDrive `mc-private/` 机器配置恢复资料（显式环境变量 > 本机配置 > 身份匹配恢复资料 > 身份默认值，实现见 `remote_machine_config.py`）。手机未读标签按成功收到的通知消息计数，而不是未读聊天数。OneDrive 同步本次不改，用户保证共享数据不并发写入。
 - 问题/答案按独立question_order/answer_order排序并在格式化前选择消息尾页；created_at/answer_at只用于时间标签，时间行累计300秒。终结重放保留顺序和时间；旧记录仅合并可信时间，不填当前时间。Kimi steer alias共用answer_identity，alias正文为空并引用answer_alias_of；旧手机忽略新增排序字段的显示边界保留。
-- Codex 和 KimiCode 的回答列表以整数千位显示会话累计 token，Alt+Y 显示原生上下文、累计 token、按输入 token 加权的缓存命中率及各自额度。Kimi V2 的上下文与累计来源见 [Kimi 运行时](kimi-runtime.md)。
-- AGY 的 Alt+Y 从本机查询时登录的账号读取周限额、5 小时限额和 Claude 与 GPT 共用周限额。面板打开后每分钟复查，超过有效期的观测显示为已过期。AGY 1.5.18 的 `/usage` 响应只有额度信息，查询期间在 AGY 外部切换账号时，MC 无法确认该次响应对应切换前还是切换后的账号。
-- RC 的累计、六行聊天信息和执行页最终回答使用 MC 提供的会话数据。协议字段和兼容边界见 [远程协议](remote-slim-protocol.md#usage-and-final-answers)。
+- 回答列表的会话累计以纯数字显示。Alt+Y 的 Codex、Kimi Code 六行信息与 AGY 八行信息由桌面聚合，并供 RC 使用。额度按当前电脑和供应商账号归属，AGY 面板打开期间会复查。字段与兼容边界见 [远程协议](remote-slim-protocol.md#usage-and-final-answers)，Kimi V2 用量来源见 [Kimi 运行时](kimi-runtime.md)。
 - 回答列表与 Enter 详情缩短网址和文件路径。Shift+Enter 的网页、文件提取、跨端正文和继续提问使用完整回答。详情编辑仅保存在临时缓冲区，关闭窗口即丢弃。
 - 普通 OpenRouter Claude 附件经过有界后台读取，提交时重验草稿归属。当前选中文件按模态编码，后续请求重放同一会话内可读取的附件，无法读取的历史附件用具名提示表示。
 - 手机端日常跨端回归使用 RC 的 `scripts/run_cross_client_regression.ps1 -Mode Local`；本仓库的 `scripts/nats_e2e_desktop_harness.py` 只提供隔离 strict-V2 fixture。真实 Cloudflare/NATS 与 Codex/Kimi provider 只能由 `-Mode Live` 验证。

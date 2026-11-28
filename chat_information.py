@@ -5,6 +5,8 @@ import threading
 import time
 from datetime import datetime
 
+from agy_acp import AGY_MODEL_ID
+
 
 CODEX_QUOTA_FIELDS = ("codex_account_label", "codex_chat_information_account_owner",
                       "codex_weekly_quota", "codex_weekly_quota_status")
@@ -32,13 +34,17 @@ def quota_reset_passed(value: object) -> bool:
     return reset is not None and reset <= datetime.now(reset.tzinfo)
 
 
-def format_quota_reset_time(value: object) -> str | None:
+def format_quota_reset_time(value: object, *, relative_day: bool = False) -> str | None:
     """Format a provider's Unix seconds or offset-aware timestamp in local time."""
     reset = _quota_reset_datetime(value)
     if reset is None:
         return None
     today = datetime.now().date()
-    week_offset = ((reset.date() - today).days + today.weekday()) // 7
+    days_until_reset = (reset.date() - today).days
+    if relative_day and days_until_reset in (0, 1):
+        day = "今天" if days_until_reset == 0 else "明天"
+        return f"{day} {reset.hour:02d}点{reset.minute:02d}分"
+    week_offset = (days_until_reset + today.weekday()) // 7
     weekday = "一二三四五六日"[reset.weekday()]
     prefix = {-1: "上", 0: "", 1: "下"}.get(week_offset)
     day = f"{prefix}周{weekday}" if prefix is not None else f"{reset.year}年{reset.month}月{reset.day}日 周{weekday}"
@@ -59,6 +65,10 @@ class ChatInformationSubscriptions:
             if now - subscription["touched"] > 120:
                 self.subscriptions.pop(key, None)
 
+    def observed_chat_ids(self) -> set[str]:
+        self.prune()
+        return {subscription["chat_id"] for subscription in self.subscriptions.values()}
+
     def interested(self, chat_id):
         self.prune()
         if any(s["chat_id"] == chat_id for s in self.subscriptions.values()):
@@ -71,16 +81,19 @@ class ChatInformationSubscriptions:
         detail_rows = frame._chat_information_rows(chat, model)
         # Keep the mobile four-row contract after the desktop added cache hits.
         rows = detail_rows[:2] + detail_rows[-2:]
-        identity = frame._chat_information_identity(chat, model)
-        provider = "codex" if model.startswith("codex/") else "kimi"
-        owner = frame._information_cache_owner(chat, provider)
+        identity = list(frame._chat_information_identity(chat, model))
+        if model == AGY_MODEL_ID:
+            owner_token = identity[3]
+            owner_generation = max(0, int(chat.get("revision") or 0))
+        else:
+            provider = "codex" if model.startswith("codex/") else "kimi"
+            _, _, owner_token, owner_generation = frame._information_cache_owner(chat, provider)
         # Account identity is only a comparison token on the phone.
-        identity = list(identity)
-        identity[3] = hashlib.sha256(str(owner[2]).encode()).hexdigest()
+        identity[3] = hashlib.sha256(str(owner_token).encode()).hexdigest()
         key = identity[0]
         previous = self.snapshots.get(key)
         revision = previous[2] if previous else 0
-        owner_identity = tuple(identity) + (int(owner[3]),)
+        owner_identity = tuple(identity) + (owner_generation,)
         total = frame._session_total_tokens(chat, model)
         facts = (tuple(detail_rows), total)
         if previous is None or previous[:2] != (owner_identity, facts):
@@ -88,7 +101,7 @@ class ChatInformationSubscriptions:
             self.snapshots[key] = (owner_identity, facts, revision)
         return {"chat_id": key, "subscription_id": subscription["subscription_id"],
                 "generation": subscription["generation"], "identity": identity,
-                "owner_generation": int(owner[3]), "revision": revision, "rows": rows,
+                "owner_generation": owner_generation, "revision": revision, "rows": rows,
                 "detail_rows": detail_rows, "session_total_tokens": total}
 
     def command(self, payload):
@@ -114,10 +127,13 @@ class ChatInformationSubscriptions:
         if previous is not None and previous["chat_id"] == chat_id and previous["generation"] == generation:
             subscription["sent"] = previous.get("sent")
         self.subscriptions[key] = subscription
+        if owner[1] == AGY_MODEL_ID:
+            self.request(*owner, context_only=bool(body.get("context_only")))
         result = self.snapshot(*owner, subscription)
         if subscription.get("sent") is None:
             subscription["sent"] = (tuple(result["identity"]), result["owner_generation"], result["revision"])
-        self.request(*owner, context_only=bool(body.get("context_only")))
+        if owner[1] != AGY_MODEL_ID:
+            self.request(*owner, context_only=bool(body.get("context_only")))
         return 200, result
 
     def changed(self, chat):
@@ -144,6 +160,10 @@ class ChatInformationSubscriptions:
         chat_id = str(chat.get("id") or "")
         if not self.interested(chat_id):
             return False
+        if model == AGY_MODEL_ID:
+            if not context_only:
+                self.frame._request_agy_quota(chat)
+            return True
         identity = self.frame._chat_information_identity(chat, model)
         provider = "codex" if model.startswith("codex/") else "kimi"
         owner = self.frame._information_cache_owner(chat, provider)

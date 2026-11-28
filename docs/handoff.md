@@ -17,6 +17,32 @@ $env:PYTHONUTF8='1'
 
 下一步用配套候选在实体设备验证争渡、TalkBack、锁屏通知及点击后的已读，并用正式 NATS 验证通知与文件实际送达。RC 离屏回焦和既有异步文件送达边界仍待现场证据。
 
+## 2026-11-29 AGY 跨端与统一工具设置
+
+AGY 跨端能力与统一工具设置已汇入两仓主分支源码。以下历史候选验证对应 MC `11ce023` 与 RC `5a73d2d`。日常安装沿用现有版本。
+
+合并候选复验中，MC 定向 138 项通过、7 项跳过，配套 RC 和回环 NATS 的端到端用例 2 项通过。
+
+- AGY 在两端显示八行聊天信息，异步刷新用量与本机当前 AGY 账号额度。MC 和 RC 保持同一中文显示标题。清除保留聊天标识、标题、目录及待发送设置，退休旧原生会话，首问重发或下一次提问才新建原生会话。
+- Codex、AGY、Kimi Code 分别记忆桌面工具默认设置，由两端新聊继承。单聊待发送设置独立保存。已运行 Codex 回合继续使用提交配置，设置实质变化后的提问独立排队。旧 Codex 冷目录在实际启动前校验模型及档位，暂未受理的手机提交恢复草稿和附件引用。
+- 01–06 完成，07 的四项跨端验收通过，宽回归门禁待完成。两项真实回环 NATS 用例运行实际 MC 与 Flutter RC，供应商为合成 AGY ACP 1.5.19 与 Codex App Server。AGY 删除确认以 ACP 能力为门槛，真实供应商、正式连接与实体读屏待单独验收。
+
+收尾复跑 `tests/test_agy_parity_nats_e2e.py tests/test_agy_information.py`，共 6 项通过。
+
+最终宽跑 MC 223 通过、11 失败、7 跳过。失败分组为广 NATS 5、AGY 运行中清除 2、旧 Codex 审批默认迁移 4，同 11 项在本次修复前的候选 `a0b5953` 复现。RC 配套宽跑 152 通过、4 失败，另工具设置/旧速度控件定向 5 通过。RC 的 4 项在前一候选 `e39fae5` 复现。下一步按同一测试入口处理宽回归并复跑；原始主分支未建立这批失败的对照。见 [RC 测试说明](../../rc/docs/current/testing.md#2026-11-29-agy-跨端与统一工具设置)。
+
+在 MC 源码工作树用以下命令复跑。保持同批 RC 为 `../rc`，已解析 Flutter 依赖，串行运行 wx 测试。只复跑回环时，仅保留第一项测试路径。
+
+```powershell
+$env:ZGWD_NATS_SERVER_PATH = 'D:/code/sj/mc/tools/nats-server/nats-server.exe'
+& D:/code/sj/mc/.venv/Scripts/python.exe -B -m pytest -p no:faulthandler -q `
+  tests/test_agy_parity_nats_e2e.py tests/test_chat_tool_settings_ui_automation.py `
+  tests/test_codex_worker_process.py tests/test_main_remote_nats_unit.py `
+  tests/test_agy_settings_ui_automation.py tests/test_agy_attachments_ui_automation.py `
+  tests/test_agy_clear_context.py tests/test_kimi_chat_settings_ui_automation.py `
+  tests/test_codex_command_approval_ui_automation.py tests/test_native_session_removal.py --tb=short
+```
+
 ## 2026-11-28 纯终端会话通知积压
 
 MC `379cd73` 配对 RC `8cfd12e`。纯终端聊天的可见通知停止新建和补发，原生会话和历史可继续使用。MC 自建聊天即使关联原生会话仍可通知。升级重建旧通知快照，保留快照水位、发布游标和独立的已读游标。见 [远程协议](remote-slim-protocol.md#recovery-and-migration)。

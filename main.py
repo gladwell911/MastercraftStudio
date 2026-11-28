@@ -640,6 +640,7 @@ class ChatFrame(
         self.selected_model = STARTUP_DEFAULT_MODEL_ID
 
         self.archived_chats = []
+        self._first_question_title_jobs = set()
         self.active_session_turns = []
         self.active_session_started_at = 0.0
         self.active_chat_id = ""

@@ -136,7 +136,7 @@ def test_information_api_200_keeps_legacy_four_rows_and_all_desktop_details(fram
     assert body["detail_rows"] == expected and len(body["detail_rows"]) == 6
     assert body["detail_rows"][2:4] == ["缓存命中：15.0%", "累计缓存命中：20.0%"]
     assert body["session_total_tokens"] == 12345
-    assert "25.0%" in body["rows"][0] and "12,345" in body["rows"][1]
+    assert "25.0%" in body["rows"][0] and "12345" in body["rows"][1]
     assert body["identity"][0:2] == ["qa-a", model]
     assert isinstance(body["owner_generation"], int) and isinstance(body["revision"], int)
     assert frame._current_chat_state is desktop and frame._chat_information_dialog is None

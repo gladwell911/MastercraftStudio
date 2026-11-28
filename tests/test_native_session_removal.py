@@ -147,9 +147,16 @@ def test_close_drains_a_confirmed_native_delete_before_the_write_fence(
     assert ChatStore(db_path).load_chat_summary(owner) is None
 
 
-@pytest.mark.parametrize(("version", "supported"), [("1.5.17", True), ("1.5.18", True), ("1.5.99", False)])
+@pytest.mark.parametrize(("version", "capabilities", "supported"), [
+    ("1.5.17", {"loadSession": True, "sessionCapabilities": {"list": {}}}, True),
+    ("1.5.18", {"loadSession": True, "sessionCapabilities": {"list": {}}}, True),
+    ("1.5.19", {"loadSession": True, "sessionCapabilities": {"list": {}}}, True),
+    ("1.5.99", {"loadSession": True, "sessionCapabilities": {"list": {}}}, True),
+    ("1.5.99", {"loadSession": True}, False),
+    ("1.5.99", {"sessionCapabilities": {"list": {}}}, False),
+])
 def test_agy_confirmation_reads_original_directory_and_never_sends_delete(
-        frame, tmp_path, monkeypatch, wait_for_wx, version, supported):
+        frame, tmp_path, monkeypatch, wait_for_wx, version, capabilities, supported):
     import agy_history
     import mc_frame_native_history
     from agy_acp import AGY_MODEL_ID, AgyError
@@ -166,8 +173,10 @@ def test_agy_confirmation_reads_original_directory_and_never_sends_delete(
     requests = []
 
     class Authority:
-        capabilities = {"loadSession": True, "sessionCapabilities": {"list": {}}}
         initialization = {"agentInfo": {"version": version}}
+
+        def __init__(self):
+            self.capabilities = capabilities
 
         def native_storage(self):
             return storage
@@ -178,6 +187,9 @@ def test_agy_confirmation_reads_original_directory_and_never_sends_delete(
         def request(self, method, params):
             requests.append((method, params))
             if method == "session/list":
+                if not params:
+                    return {"sessions": [{"sessionId": "another-session"}], "nextCursor": "page-2"}
+                assert params == {"cursor": "page-2"}
                 return {"sessions": []}
             if method == "session/load":
                 raise AgyError("Synthetic native error", code=-32002, rpc_message=f"Session not found: {sid}")
@@ -196,7 +208,7 @@ def test_agy_confirmation_reads_original_directory_and_never_sends_delete(
     assert "F4" in detail["description"]
     response = _confirm_remote_removal(frame, owner, wait_for_wx, expected_status=200 if supported else 409)
     if supported:
-        assert [method for method, _ in requests] == ["session/list", "session/load"]
+        assert [method for method, _ in requests] == ["session/list", "session/list", "session/load"]
     else:
         assert "当前 AGY 版本" in response["message"]
         assert requests == []

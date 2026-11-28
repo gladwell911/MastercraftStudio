@@ -45,7 +45,7 @@ def format_session_total_tokens(value: Any) -> str:
     value = native_token_count(value)
     if value is None:
         return "累计暂无"
-    return f"累计 {value // 1000}k"
+    return f"累计 {value}"
 
 MODEL_CONTEXT_WINDOWS = {
     "codex/main": 258400,

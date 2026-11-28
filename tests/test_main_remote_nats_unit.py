@@ -1276,7 +1276,7 @@ def test_rc_attachment_wire_upload_and_provider_submission(frame, monkeypatch, t
     frame.file_service = service
     frame._chat_store_enabled = True
     frame.active_chat_id = frame.current_chat_id = "desktop-current"
-    model = {"codex": main.DEFAULT_CODEX_MODEL, "kimi": "kimi/main",
+    model = {"codex": "codex/gpt-5.4-medium", "kimi": "kimi/main",
              "claude": "anthropic/claude-sonnet-4.6", "unsupported": "openai/gpt-5.2"}[provider]
     for chat in ("chosen-chat", "different-chat"):
         frame.chat_store.upsert_chat({"id": chat, "title": "Same title", "model": model})
@@ -1405,6 +1405,21 @@ def test_rc_attachment_wire_upload_and_provider_submission(frame, monkeypatch, t
             assert not questions()
             return
         if provider == "codex":
+            requests = []
+            monkeypatch.setattr(frame, "_request_codex_settings_catalog", lambda: requests.append(True))
+            status, response = rpc("message", **submit)
+            assert (status, response["error"]) == (409, "tool_catalog_unavailable")
+            assert requests == [True]
+            assert frame.chat_store.remote_attachment_send(
+                ("laptop", "phone", "chosen-chat", "stable", 0),
+            )["state"] == "uploading"
+            assert not rejected_once and not sent and not questions()
+            frame._apply_codex_settings_catalog({
+                "models": [{"model": "gpt-5.4", "supportedReasoningEfforts": [
+                    {"reasoningEffort": "medium"},
+                ], "defaultReasoningEffort": "medium"}],
+                "modes": [], "default_model": "gpt-5.4",
+            }, "")
             assert rpc("message", **submit)[0] == 400
             assert frame.chat_store.count_turns("chosen-chat") == 0
             assert frame._find_archived_chat("chosen-chat")["turns"] == []

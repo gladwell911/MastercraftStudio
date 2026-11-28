@@ -55,6 +55,11 @@ NATIVE_CHAT_FIELDS = (
     "native_notification_baseline", "native_unresolved_turn",
 )
 
+AGY_CLEAR_BINDING_FIELDS = (
+    "agy_session_id", "agy_native_owner", "agy_handoff_source_id",
+    *(field for field in NATIVE_CHAT_FIELDS if field != "native_cwd"),
+)
+
 TITLE_FIELDS = ("title", "title_source", "title_manual", "title_updated_at", "title_revision")
 
 
@@ -67,18 +72,17 @@ def merge_native_title(chat, provider, title, observed_at, *, explicit=True, app
     if previous_native != title:
         chat.update(native_title=title,
                     native_title_revision=int(chat.get("native_title_revision") or 0) + 1)
-    if (provider == "agy" and chat.get("agy_desktop_settings")
-            and chat.get("title_source") == "default" and not app_manual):
+    if provider == "agy" and not app_manual:
         return
     if provider == "codex" and not explicit and not app_manual:
         if chat.get("title_manual") or (chat.get("title") and chat["title"] != previous_native):
             return
-    if provider != "agy" and not explicit and chat.get("title_manual") and not app_manual:
+    if not explicit and chat.get("title_manual") and not app_manual:
         return
     if chat.get("title_manual") and not app_manual and (
-            provider == "agy" or not previous_native or previous_native == title):
+            not previous_native or previous_native == title):
         return
-    if (provider != "agy" and not explicit and chat.get("title_source") not in (None, "", "default", "native")):
+    if not explicit and chat.get("title_source") not in (None, "", "default", "native"):
         return
     if app_manual or chat.get("title") != title:
         chat.update(title=title, title_source="manual" if app_manual or chat.get("title_manual") else "native",

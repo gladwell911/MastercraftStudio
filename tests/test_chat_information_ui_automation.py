@@ -60,6 +60,172 @@ def _information_command(frame, *, context_only=False, release=False, generation
                  "context_only": context_only, "release": release}})
 
 
+def test_long_agy_history_shares_one_background_summary_between_information_and_pages(
+    frame, monkeypatch, wait_for_wx,
+):
+    import agy_information
+
+    _, target, published, _, _ = _scoped_information_fixture(frame, monkeypatch, "agy/main")
+    target.update(agy_session_id="agy-session-a", agy_native_owner="native-owner-a")
+    owner = ["agy-session-a", "native-owner-a", None, None]
+    target["turns"] = [
+        {"model": "agy/main", "request_status": "done", "question": f"Question {index}",
+         "agy_usage_owner": owner, "agy_prompt_usage": {"totalTokens": 5}}
+        for index in range(100)
+    ]
+    measurements = agy_information._agy_session_measurements
+    calls = []
+    started, release = threading.Event(), threading.Event()
+
+    def held_measurements(chat, turns):
+        if len(turns) == 100:
+            calls.append(threading.current_thread())
+            started.set()
+            if threading.current_thread() is not threading.main_thread():
+                release.wait(4)
+        return measurements(chat, turns)
+
+    monkeypatch.setattr(agy_information, "_agy_session_measurements", held_measurements)
+    try:
+        status, pending = _information_command(frame, context_only=True)
+        assert status == 200 and pending["session_total_tokens"] is None
+        assert started.wait(1)
+        for before in (100, 99):
+            status, page = frame._remote_api_history_read_ui({"chat_id": target["id"], "limit": 1,
+                                                              "before_turn_index": before})
+            assert status == 200 and len(page["chat"]["turns"]) == 1
+            assert page["chat"]["session_usage"]["tokens"] is None
+    finally:
+        release.set()
+    wait_for_wx(lambda: any(event.get("session_total_tokens") == 500 for event in published),
+                "background AGY summary")
+    assert _information_command(frame, context_only=True)[1]["session_total_tokens"] == 500
+    assert len(calls) == 1 and calls[0] is not threading.main_thread()
+
+
+def test_repeated_cold_agy_information_reads_use_in_memory_clear_revision(frame, monkeypatch, wait_for_wx):
+    _, target, published, _, _ = _scoped_information_fixture(frame, monkeypatch, "agy/main")
+    target.update(agy_session_id="agy-session-a", agy_native_owner="native-owner-a", revision=3)
+    frame.chat_store.upsert_chat(target)
+    frame.chat_store.replace_turns(target["id"], [
+        {"model": "agy/main", "question": "Archived prompt", "request_status": "done",
+         "agy_usage_owner": ["agy-session-a", "native-owner-a", None, None],
+         "agy_prompt_usage": {"totalTokens": 45}},
+    ])
+    assert _information_command(frame, context_only=True)[0] == 200
+    wait_for_wx(lambda: any(event.get("session_total_tokens") == 45 for event in published),
+                "initial cold AGY summary")
+
+    reads = []
+    authority = frame.chat_store.get_clear_reconciliation_authority
+
+    def counted_authority(owner):
+        reads.append(owner)
+        return authority(owner)
+
+    monkeypatch.setattr(frame.chat_store, "get_clear_reconciliation_authority", counted_authority)
+    for _ in range(2):
+        assert _information_command(frame, context_only=True)[1]["session_total_tokens"] == 45
+    assert reads == []
+
+
+def test_mobile_agy_information_refreshes_quota_without_desktop_dialog(frame, monkeypatch, wait_for_wx):
+    import agy_information
+    import mc_frame_chat_information
+
+    desktop, target, published, _, _ = _scoped_information_fixture(frame, monkeypatch, "agy/main")
+    target.update(agy_session_id="agy-session-a", agy_native_owner="native-owner-a",
+                  native_account="private-account", native_identity="private-native-identity")
+    turn = {"model": "agy/main", "session_id": "agy-session-a", "request_status": "done",
+            "agy_usage_owner": ["agy-session-a", "native-owner-a", "private-account", "private-native-identity"],
+            "agy_context_tokens": [145, 2048], "agy_prompt_usage": {"totalTokens": 12345}}
+    target["turns"] = [turn]
+    clock = SimpleNamespace(now=100)
+    monkeypatch.setattr(agy_information, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    reads = []
+
+    def read_quota():
+        reads.append(clock.now)
+        return "", {"Gemini 周限额": ("93%" if clock.now == 100 else "94%", None)}, clock.now
+
+    monkeypatch.setattr(mc_frame_chat_information, "read_agy_quota", read_quota)
+    monkeypatch.setattr(mc_frame_chat_information, "read_agy_quota_account", lambda: "same-login")
+
+    def information_events():
+        return [event for event in published if event["type"] == "chat_information_changed"]
+
+    status, snapshot = _information_command(frame)
+    assert status == 200, snapshot
+    assert snapshot["detail_rows"] == [
+        "当前上下文：已用 7.1%（145 / 2048 token）", "会话累计 token：12345",
+        "当前缓存命中：暂不可用", "累计缓存命中：暂不可用", "Gemini 周限额：查询中",
+        "Gemini 5 小时限额：查询中", "Claude 和 GPT 共用周限额：查询中",
+        "Claude 和 GPT 共用 5 小时限额：查询中",
+    ]
+    assert snapshot["session_total_tokens"] == 12345
+    assert snapshot["identity"][:3] == ["phone-a", "agy/main", "agy-session-a"]
+    assert len(snapshot["identity"][3]) == 64 and "private-account" not in str(snapshot)
+    wait_for_wx(lambda: bool(information_events()), "mobile AGY quota push")
+    first = information_events()[-1]
+    assert first["detail_rows"][4] == "Gemini 周限额：剩余 93%，重置时间暂不可用"
+    assert first["subscription_id"] == "phone-page" and first["generation"] == 1
+    assert first["revision"] > snapshot["revision"]
+    assert reads == [100]
+
+    clock.now += 60
+    assert _information_command(frame, context_only=True)[1]["detail_rows"][4] == "Gemini 周限额：已过期"
+    assert reads == [100]
+    assert _information_command(frame)[0] == 200
+    wait_for_wx(lambda: "剩余 94%" in information_events()[-1]["detail_rows"][4], "refreshed mobile AGY quota")
+    assert reads == [100, 160]
+    assert frame._current_chat_state is desktop and frame._chat_information_dialog is None
+
+
+def test_same_pair_agy_login_change_replaces_pending_and_cached_quota(frame, monkeypatch, wait_for_wx):
+    import mc_frame_chat_information
+
+    _, target, published, _, _ = _scoped_information_fixture(frame, monkeypatch, "agy/main")
+    target.update(agy_session_id="historical-session", agy_native_owner="historical-owner",
+                  native_account="historical-account")
+    local = SimpleNamespace(account="first-account")
+    monkeypatch.setattr(mc_frame_chat_information, "read_agy_quota_account", lambda: local.account, raising=False)
+    first_started = threading.Event()
+    release_first = threading.Event()
+    first_finished = threading.Event()
+    reads = []
+
+    def read_quota():
+        account = local.account
+        reads.append(account)
+        remaining = {"first-account": "91%", "second-account": "92%", "third-account": "93%"}[account]
+        if account == "first-account":
+            first_started.set()
+            release_first.wait(6)
+            first_finished.set()
+        return "", {"Gemini 周限额": (remaining, None)}, time.monotonic()
+
+    monkeypatch.setattr(mc_frame_chat_information, "read_agy_quota", read_quota)
+    def observed(remaining):
+        return any(event.get("type") == "chat_information_changed"
+                   and remaining in event["detail_rows"][4] for event in published)
+    try:
+        assert _information_command(frame)[0] == 200
+        wait_for_wx(first_started.is_set, "first login quota request")
+        local.account = "second-account"
+        assert _information_command(frame)[0] == 200
+        wait_for_wx(lambda: observed("92%"), "new login quota alongside older request")
+        release_first.set()
+        wait_for_wx(first_finished.is_set, "older login quota returned")
+        local.account = "third-account"
+        fresh = _information_command(frame)[1]
+        assert "92%" not in fresh["detail_rows"][4]
+        wait_for_wx(lambda: observed("93%"), "new login quota despite fresh older cache")
+        assert not observed("91%")
+        assert reads == ["first-account", "second-account", "third-account"]
+    finally:
+        release_first.set()
+
+
 def test_mobile_information_reads_archived_owner_without_switching_desktop(frame, monkeypatch):
     desktop, target, published, reads, ready = _scoped_information_fixture(frame, monkeypatch)
     status, snapshot = _information_command(frame)
@@ -1140,7 +1306,7 @@ def test_codex_chat_information_list_arrows_and_escape_restore_focus(frame, wx_a
     dialog = frame._chat_information_dialog
     wx_app.Yield()
     assert main.wx.Window.FindFocus() is dialog.information_list
-    assert dialog.information_list.GetStrings()[0] == "当前上下文：已用 4.6%（11,891 / 258,400 token）"
+    assert dialog.information_list.GetStrings()[0] == "当前上下文：已用 4.6%（11891 / 258400 token）"
     assert dialog.information_list.GetCount() == 6
 
     _send_key(dialog.information_list, 0x28)
@@ -1233,7 +1399,7 @@ def test_stale_chat_information_refresh_cannot_cross_identity(frame, wx_app, ide
     assert list(dialog.information_list.GetStrings()) == old_rows
     assert frame._show_chat_information()
     assert frame._chat_information_dialog is not dialog
-    assert "9,000" in frame._chat_information_dialog.information_list.GetString(0)
+    assert "9000" in frame._chat_information_dialog.information_list.GetString(0)
     frame._chat_information_dialog.Close()
     wx_app.Yield()
 
@@ -1277,7 +1443,7 @@ def test_codex_thread_reset_discards_old_usage_until_new_thread_reports(frame, w
     wx_app.Yield()
     assert frame._show_chat_information()
     dialog = frame._chat_information_dialog
-    assert "5,000" in dialog.information_list.GetString(0)
+    assert "5000" in dialog.information_list.GetString(0)
 
     if reset_via_clear:
         frame._handle_codex_clear_command(chat)
@@ -1318,7 +1484,7 @@ def test_codex_thread_reset_discards_old_usage_until_new_thread_reports(frame, w
                                    usage={"used_tokens": 1000, "context_window": 10000,
                                           "source": "codex", "exact": True, "fresh": True}),
     )
-    assert "1,000" in dialog.information_list.GetString(0)
+    assert "1000" in dialog.information_list.GetString(0)
     dialog.Close()
     wx_app.Yield()
 
@@ -1723,12 +1889,12 @@ def test_early_codex_usage_survives_ack_but_not_clear_generation(frame, wx_app, 
                                    data={"turn_idx": 0, "context_generation": 0}, usage=first_usage),
     )
     assert ("chat-1", 0) in frame._pending_context_usage_by_turn
-    assert "1,000" in dialog.information_list.GetString(0)
+    assert "1000" in dialog.information_list.GetString(0)
 
     frame._apply_codex_worker_thread_state("chat-1", {"thread_id": "thread-1", "turn_id": "turn-1", "turn_idx": 0,
                                                        "context_generation": 0})
     assert ("chat-1", 0) in frame._pending_context_usage_by_turn
-    assert "1,000" in dialog.information_list.GetString(0)
+    assert "1000" in dialog.information_list.GetString(0)
 
     frame._handle_codex_clear_command(chat)
     wx_app.Yield()
@@ -1760,7 +1926,7 @@ def test_early_codex_usage_survives_ack_but_not_clear_generation(frame, wx_app, 
     frame._apply_codex_worker_thread_state("chat-1", {"thread_id": "thread-2", "turn_id": "turn-2", "turn_idx": 1,
                                                        "context_generation": chat["codex_context_generation"]})
     assert ("chat-1", 1) in frame._pending_context_usage_by_turn
-    assert "1,000" in dialog.information_list.GetString(0)
+    assert "1000" in dialog.information_list.GetString(0)
     dialog.Close()
     wx_app.Yield()
 

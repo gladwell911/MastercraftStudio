@@ -15,6 +15,7 @@ from codex_client import (
     DEFAULT_CODEX_MODEL,
     DEFAULT_CODEX_SANDBOX,
     codex_approval_parameters,
+    codex_cli_config_for_model,
     codex_service_tier_label,
     is_codex_model,
     normalize_codex_approval_mode,
@@ -421,6 +422,10 @@ class CodexSessionsMixin:
             if chat.get("codex_service_tier") != tier:
                 self._mark_chat_metadata_dirty(chat)
             chat["codex_service_tier"] = tier
+            pending = self._saved_chat_tool_settings(chat, "codex")
+            if pending and pending.get("speed") != (tier or "standard"):
+                chat["chat_tool_settings"] = {**pending, "speed": tier or "standard"}
+                self._mark_chat_metadata_dirty(chat)
         if chat is getattr(self, "_current_chat_state", None):
             self._current_chat_state["codex_service_tier"] = tier
         self._invalidate_remote_state_cache()
@@ -453,17 +458,16 @@ class CodexSessionsMixin:
             return
         self._unavailable_tool_settings.discard("speed")
         chat = self._visible_codex_speed_chat()
-        previous_tier = self._codex_service_tier_for_chat(chat)
-        requested_tier = normalize_codex_service_tier(self.codex_speed_combo.GetValue())
-        if requested_tier == previous_tier:
+        pending = self._saved_chat_tool_settings(chat, "codex")
+        previous_speed = (pending or {}).get("speed") or self._codex_service_tier_for_chat(chat)
+        speed = self._selected_tool_value(self.codex_speed_combo)
+        if speed == previous_speed:
             return
-        tier = self._set_codex_service_tier_for_chat(chat, requested_tier)
-        label = codex_service_tier_label(tier)
-        if self.codex_speed_combo.GetValue() != label:
-            self.codex_speed_combo.SetValue(label)
-        self._defer_chat_state_save()
+        self._record_desktop_tool_preferences(self._pending_tool_settings(), chat, changed=("speed",))
+        chat["codex_service_tier"] = normalize_codex_service_tier(speed)
+        self._invalidate_remote_state_cache()
         suffix = "，将在下一条 Codex 请求生效" if bool(getattr(self, "is_running", False)) else ""
-        self.SetStatusText(f"Codex 速度已切换为{codex_service_tier_label(tier)}{suffix}")
+        self.SetStatusText(f"Codex 速度已切换为{self.codex_speed_combo.GetValue()}{suffix}")
         return
 
     @staticmethod
@@ -850,7 +854,9 @@ class CodexSessionsMixin:
             turn = turns[turn_idx]
             turn["codex_context_generation"] = int(target_chat.get("codex_context_generation") or 0)
             turn["codex_start_generation"] = turn["codex_context_generation"]
-            self._prepare_codex_tool_turn(turn, turns[:turn_idx])
+            self._prepare_codex_tool_turn(
+                turn, turns[:turn_idx], native_user_config=bool(target_chat.get("codex_user_home")),
+            )
             if turn.get("codex_settings_force_new") and (
                     self._codex_tool_queue_blocked(chat_id, turns[:turn_idx])
                     or any(self._is_codex_tool_turn_queued(row) for row in turns[:turn_idx])):
@@ -865,19 +871,41 @@ class CodexSessionsMixin:
         bindings.app.threading.Thread(target=_worker, daemon=True).start()
 
     @staticmethod
-    def _prepare_codex_tool_turn(turn, prior_turns):
+    def _prepare_codex_tool_turn(turn, prior_turns, *, native_user_config=False):
+        if any(isinstance(row, dict) and is_codex_model(row.get("model"))
+               and row.get("request_status") == "queued" for row in prior_turns):
+            turn["codex_settings_force_new"] = True
+            return
         settings = turn.get("tool_settings")
         if not settings or not settings.get("model"):
             return
-        previous = next((row for row in reversed(prior_turns) if isinstance(row, dict)
-                         and is_codex_model(row.get("model")) and not row.get("local_command")
-                         and (row.get("request_question") or row.get("question"))), None)
+        prior_codex = [row for row in reversed(prior_turns) if isinstance(row, dict)
+                       and is_codex_model(row.get("model")) and not row.get("local_command")
+                       and (row.get("request_question") or row.get("question"))]
+        previous = next((row for row in prior_codex if row.get("request_status") in {"pending", "running"}),
+                        prior_codex[0] if prior_codex else None)
         if previous is None:
             return
         before = previous.get("tool_settings") or {}
-        changed = (any(settings.get(key) != before.get(key) for key in ("model", "effort"))
-                   if before.get("model") else settings.get("explicit", False))
-        if previous.get("request_status") == "queued" or changed:
+        legacy = {} if native_user_config else codex_cli_config_for_model(previous.get("model", ""))
+        # Keep the historical values even if the live directory has retired them.
+        old_model = before.get("model") or legacy.get("model")
+        old_effort = before.get("effort")
+        if not old_effort and old_model == legacy.get("model"):
+            old_effort = legacy.get("model_reasoning_effort")
+        model_changed = (
+            (settings["model"] != old_model if old_model else bool(settings.get("explicit")))
+            or (settings.get("effort") != old_effort if old_effort else
+                bool(settings.get("effort") and (before.get("model") or settings.get("explicit"))))
+        )
+        changed = (
+            model_changed
+            or (settings.get("mode") or "default") != (before.get("mode") or "default")
+            or (settings.get("speed") or "standard") != (
+                before.get("speed") or normalize_codex_service_tier(previous.get("codex_service_tier")) or "standard"
+            )
+        )
+        if changed:
             turn["codex_settings_force_new"] = True
 
     @staticmethod
@@ -1193,10 +1221,13 @@ class CodexSessionsMixin:
             service_tier = self._codex_service_tier_for_chat(target_chat)
             tool_settings = {}
             settings_force_new = False
+            expected_turn_id = ""
             if 0 <= turn_idx < len(target_turns) and isinstance(target_turns[turn_idx], dict):
                 turn = target_turns[turn_idx]
                 tool_settings = turn.get("tool_settings") or {}
                 settings_force_new = bool(turn.get("codex_settings_force_new"))
+                if not settings_force_new:
+                    expected_turn_id = str(turn.get("codex_expected_turn_id") or "")
                 if "codex_service_tier" in turn:
                     service_tier = normalize_codex_service_tier(turn["codex_service_tier"])
             turn_attachments = []
@@ -1216,6 +1247,8 @@ class CodexSessionsMixin:
                 if not (isinstance(native_owner, dict)
                         and str(native_owner.get("turn_id") or "").strip() == turn_id):
                     should_steer = False
+            if expected_turn_id and (not should_steer or turn_id != expected_turn_id):
+                raise RuntimeError("此 Codex 回合已结束或已更换。")
             client.start()
             if not self._model_startup_request_is_current(chat_id, turn_idx, startup_request):
                 return
@@ -1233,6 +1266,7 @@ class CodexSessionsMixin:
                 attachments=turn_attachments,
                 service_tier=service_tier,
                 should_steer=should_steer,
+                require_existing_turn=bool(expected_turn_id),
                 tool_settings=tool_settings,
                 settings_force_new=settings_force_new,
                 require_existing_terminal=bool(thread_id and thread_id == target_chat.get("codex_terminal_thread")
@@ -1268,7 +1302,7 @@ class CodexSessionsMixin:
         target_chat, is_current_target = self._codex_worker_target_chat(chat_id)
         if not isinstance(target_chat, dict):
             return
-        target_chat["codex_service_tier"] = normalize_codex_service_tier(service_tier)
+        target_chat.setdefault("codex_service_tier", normalize_codex_service_tier(service_tier))
         target_turns = self.active_session_turns if is_current_target else target_chat.get("turns")
         if isinstance(target_turns, list) and 0 <= int(turn_idx) < len(target_turns):
             turn = target_turns[int(turn_idx)]

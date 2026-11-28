@@ -367,6 +367,8 @@ class NativeHistoryMixin:
             return
         if committed:
             self._publish_title_update(owner, committed)
+            if provider == "agy":
+                self._backfill_agy_display_title(chat)
 
     @staticmethod
     def _rename_title_response(chat):
@@ -401,8 +403,9 @@ class NativeHistoryMixin:
         self._merge_published_title(chat, committed)
         if getattr(self, "_closing", False):
             return
-        if before != (chat.get("title_revision"), chat.get("native_title_revision")):
+        if before[0] != chat.get("title_revision"):
             self._upsert_history_row(owner, allow_reorder=False)
+        if before != (chat.get("title_revision"), chat.get("native_title_revision")):
             self._push_remote_title_changed(chat)
 
     def _push_remote_title_changed(self, chat):
@@ -515,6 +518,8 @@ class NativeHistoryMixin:
         if getattr(self, "_closing", False):
             return 200, {}
         if changed is None:
+            if session.identity.provider == "agy":
+                self._backfill_agy_display_title(self._history_chat_for_id(owner))
             self._schedule_next_codex_tool_turn(owner)
             self._schedule_next_kimi_tool_turn(owner)
             return 200, {}
@@ -565,14 +570,18 @@ class NativeHistoryMixin:
                 if (active and self.view_mode == "active") or self.view_history_id == owner:
                     if not self._navigation_quiet_active():
                         self._render_answer_list(preserve_panel=True)
-        self._sort_archived_chats()
-        self._upsert_history_row(owner, allow_reorder=target is None or bool(recovered)
-                                 or changed["turn_count"] > prior_count)
         if title_only:
+            if prior_titles[0] != target.get("title_revision"):
+                self._upsert_history_row(owner, allow_reorder=False)
             if prior_titles != (target.get("title_revision"), target.get("native_title_revision")):
                 self._push_remote_title_changed(target)
         else:
+            self._sort_archived_chats()
+            self._upsert_history_row(owner, allow_reorder=target is None or bool(recovered)
+                                     or changed["turn_count"] > prior_count)
             self._push_remote_history_changed(owner)
+        if session.identity.provider == "agy":
+            self._backfill_agy_display_title(target if target is not None else self._history_chat_for_id(owner), turns)
         if session.identity.provider == "codex":
             self._schedule_next_codex_tool_turn(owner)
         elif session.identity.provider == "kimi":
@@ -581,4 +590,8 @@ class NativeHistoryMixin:
             if not isinstance(target.get("turns"), list):
                 target["turns"] = turns
             self._schedule_next_agy_tool_turn(owner, turns)
+        if session.identity.provider == "agy" and target is not None and (
+                recovered or changed["turn_count"] != prior_count):
+            self._invalidate_agy_usage_summary(owner)
+            self._refresh_chat_information(target)
         return 200, {}

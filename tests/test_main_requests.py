@@ -471,7 +471,7 @@ def test_new_chat_from_history_clears_history_view_and_resets_context_usage(fram
     assert frame.view_mode == "active"
     assert frame.view_history_id is None
     assert frame._pending_context_usage_by_turn == {}
-    assert "暂无" in list(frame.answer_list.GetStrings())
+    assert "累计暂无" in list(frame.answer_list.GetStrings())
 
 
 @pytest.mark.parametrize("model", ["openai/gpt-5.2", "claudecode/default", "codex/main", "openclaw/main"])
@@ -534,7 +534,7 @@ def test_new_chat_clicked_resets_context_usage_for_model_variants(frame, monkeyp
     assert frame.view_history_id is None
     assert frame._pending_context_usage_by_turn == {}
     assert frame._current_chat_state.get("context_usage") is None
-    assert frame.answer_list.GetString(0) == "暂无"
+    assert frame.answer_list.GetString(0) == "累计暂无"
 
 
 def test_submit_question_marks_turn_pending_with_recovery_metadata(frame, monkeypatch):
@@ -1735,6 +1735,9 @@ def test_new_chat_preserves_current_codex_speed_combo_selection(frame, monkeypat
     frame.model_combo.SetValue(main.model_display_name(main.DEFAULT_CODEX_MODEL))
     frame._current_chat_state["model"] = main.DEFAULT_CODEX_MODEL
     frame.codex_speed_combo.SetValue("快速")
+    event = wx.CommandEvent(wx.wxEVT_COMBOBOX, frame.codex_speed_combo.GetId())
+    event.SetEventObject(frame.codex_speed_combo)
+    frame.codex_speed_combo.GetEventHandler().ProcessEvent(event)
     monkeypatch.setattr(frame, "_save_state", lambda *args, **kwargs: None)
     monkeypatch.setattr(frame, "_push_remote_history_changed", lambda *args, **kwargs: None)
     monkeypatch.setattr(frame, "_refresh_openclaw_sync_lifecycle", lambda *args, **kwargs: None)

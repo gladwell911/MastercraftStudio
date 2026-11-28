@@ -18,10 +18,10 @@ from agy_acp import (
 from agy_execution import AgyExecution, interaction_questions, interaction_result
 from agy_information import agy_context_tokens, agy_usage_owner
 from mc_frame_settings import REQUESTING_TEXT
-from mc_frame_tool_settings import EFFORT_NAMES, TOOLS, tool_for_route
+from mc_frame_tool_settings import EFFORT_NAMES, TOOLS, tool_for_route, tool_settings_fallback_notice
 
 
-from native_history import NativeSessionIdentity
+from native_history import AGY_CLEAR_BINDING_FIELDS, NativeSessionIdentity
 
 
 AGY_CHAT_SCOPE_FIELDS = ("model", "agy_session_id", "agy_native_owner", "native_identity",
@@ -91,6 +91,8 @@ class AgyRun:
     dialog: wx.Dialog | None = None
     terminal_rejected: bool = False
     saved_chat: dict | None = None
+    retired: threading.Event = field(default_factory=threading.Event)
+    prompt_lock: object = field(default_factory=threading.Lock)
 
     def __post_init__(self):
         self.action_id = self.turn_id
@@ -375,6 +377,7 @@ class AgySessionsMixin:
                     self._pending_input_attachments = []
             self._upsert_history_row(chat_id)
             self._invalidate_remote_state_cache()
+            self._refresh_chat_information(self._find_archived_chat(chat_id))
             self._push_remote_history_changed(chat_id)
             self._play_send_sound()
         self.SetStatusText(error or "已完成 AGY 接续")
@@ -405,7 +408,42 @@ class AgySessionsMixin:
         if not isinstance(chat, dict):
             return None
         run = self._agy_busy.get(chat.get("id"))
-        return run if run and run.scope == self._agy_chat_scope(chat) and run.owns_turn() else None
+        return run if run and not run.retired.is_set() and run.scope == self._agy_chat_scope(chat) and run.owns_turn() else None
+
+    def _clear_agy_chat_runtime(self, chat):
+        if chat.get("model") != AGY_MODEL_ID:
+            return
+        chat_id = chat["id"]
+        run = self._agy_busy.pop(chat_id, None)
+        client = self._agy_clients.pop(chat_id, None)
+        for field in AGY_CLEAR_BINDING_FIELDS:
+            chat.pop(field, None)
+        if run is not None:
+            run.retired.set()
+            run.interactions.clear()
+            self._dismiss_agy_dialog(run)
+        if client is None and run is None:
+            return
+
+        def close_retired():
+            active = None
+            if run is not None:
+                with run.prompt_lock:
+                    active = run.client
+                    if active is not None and run.prompt is not None:
+                        try:
+                            active.cancel_prompt(run.prompt)
+                        except (AgyError, OSError):
+                            pass
+            clients = [active] if active is client else [active, client]
+            for owned in clients:
+                if owned is not None:
+                    try:
+                        owned.close()
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+
+        threading.Thread(target=close_retired, name="agy-clear-retired-session", daemon=True).start()
 
     def _agy_terminal_write_rejected(self, owner):
         run = self._agy_busy.get(owner)
@@ -480,8 +518,9 @@ class AgySessionsMixin:
         self.chat_store.set_meta(self._agy_workspace_preference_key(), cwd)
         self._agy_clients[chat_id] = client
 
-    def _agy_tool_settings_options(self):
-        chat = self._visible_codex_speed_chat()
+    def _agy_tool_settings_options(self, chat=None):
+        if chat is None:
+            chat = self._visible_codex_speed_chat()
         options = chat.get("agy_options") or getattr(self, "_agy_settings_catalog", ())
         return agy_settings.control_options(options, EFFORT_NAMES)
 
@@ -495,6 +534,7 @@ class AgySessionsMixin:
 
         def finish(options, error):
             self._agy_catalog_pending = False
+            self._agy_settings_catalog_error = "无法读取 AGY 模型目录" if error else ""
             if getattr(self, "_agy_settings_catalog", None):
                 return
             self._agy_settings_catalog = options
@@ -502,8 +542,9 @@ class AgySessionsMixin:
                 if error:
                     self.SetStatusText(f"无法读取 AGY 模型目录：{error}")
                 else:
-                    self._refresh_tool_setting_choices({key: value for key, value in self._pending_tool_settings().items()
-                                                        if value})
+                    selected = {key: value for key, value in self._pending_tool_settings().items() if value}
+                    self._refresh_tool_setting_choices(dict(selected, **self._restored_tool_settings), notify_fallback=True)
+                    self._restored_tool_settings = {}
 
         def read():
             try:
@@ -544,7 +585,6 @@ class AgySessionsMixin:
             try:
                 if self._visible_clear_owner() != prior or self._current_tool() != "agy":
                     return
-                settings = {key: value for key, value in self._pending_tool_settings().items() if value}
                 self._agy_settings_catalog = fields["agy_options"]
                 fields["agy_desktop_settings"] = True
                 committed = self._on_new_chat_clicked(None, title=title, title_manual=title_manual,
@@ -552,13 +592,17 @@ class AgySessionsMixin:
                 if committed:
                     cwd = fields["agy_workspace"]
                     self._remember_agy_workspace(client, self.active_chat_id, cwd)
-                    self._refresh_tool_setting_choices(settings)
                     try:
-                        self._agy_config_for_tool_settings(fields["agy_options"], settings)
+                        self._agy_config_for_tool_settings(fields["agy_options"], self._pending_tool_settings())
                     except AgyError as exc:
                         self.SetStatusText(str(exc))
                     else:
-                        self.SetStatusText(f"已开始 AGY 聊天，项目目录：{cwd}")
+                        pending = self._saved_chat_tool_settings(self._current_chat_state, "agy") or {}
+                        notice = tool_settings_fallback_notice("agy", pending, self._pending_tool_settings())
+                        status = f"已开始 AGY 聊天，项目目录：{cwd}"
+                        self.SetStatusText(f"{status}。{notice}" if notice else status)
+                        if notice:
+                            self._speak_text_via_screen_reader(notice)
             finally:
                 if not committed:
                     client.close()
@@ -587,6 +631,8 @@ class AgySessionsMixin:
         except AgyError as exc:
             return 400, {"accepted": False, "message": str(exc)}
         chat["agy_config"] = config
+        chat.pop("chat_tool_settings", None)
+        chat.pop("agy_desktop_settings", None)
         self.chat_store.upsert_chat(chat)
         return 200, {"accepted": True, "chat_id": chat_id}
 
@@ -598,8 +644,6 @@ class AgySessionsMixin:
             raise AgyError("此 AGY 聊天正在更新原生历史，请稍后重试")
         if not queued and chat_id in self._agy_busy:
             raise AgyError("此 AGY 聊天正在执行，请等待当前回答完成")
-        if not chat.get("agy_session_id"):
-            raise AgyError("请先新建 AGY 聊天")
         return validate_workspace(str(chat.get("agy_workspace") or ""))
 
     def _agy_desktop_submission(self, chat, turns, settings):
@@ -620,7 +664,7 @@ class AgySessionsMixin:
             previous_turn = next((turn for turn in reversed(agy_turns) if turn.get("request_status") != "queued"), {})
             if previous_turn.get("request_status") in {"pending", "running", "unknown"}:
                 raise AgyError("原 AGY 回合的结果待确认，已排队的问题保留。请先同步原生历史。")
-        changed = any(settings.get(key) != previous.get(key) for key in ("model", "effort"))
+        changed = any(settings.get(key) != previous.get(key) for key in ("model", "effort", "mode"))
         return settings, queued or bool(run and changed)
 
     def _schedule_next_agy_tool_turn(self, chat_id, turns):
@@ -751,6 +795,39 @@ class AgySessionsMixin:
                     self._active_request_count = 1
                     self.SetStatusText("正在发送排队的问题")
 
+        def bind_new_session(client):
+            binding = {
+                "agy_session_id": client.session_id,
+                "agy_native_owner": client.native_owner(pair_id),
+                "native_identity": self._agy_native_identity(client, client.session_id),
+                "native_account": client.native_account(),
+                "native_cwd": cwd,
+                "agy_options": client.options or options,
+            }
+            pending = dict(submitted_turn, request_resume_token={"session_id": client.session_id})
+
+            def apply_binding():
+                target, current_turns, _ = self._chat_target_for_request(chat_id)
+                if (self._clear_pending_for(chat_id) or self._agy_run_for_chat(target) is not run
+                        or not store.bind_agy_session_for_turn(chat_id, turn_idx, durable_scope, revision,
+                                                               pending, binding)):
+                    return 409, {}
+                target.update(binding)
+                current_turns[turn_idx].update(pending)
+                run.scope = self._agy_chat_scope(target)
+                self._invalidate_remote_state_cache()
+                self._refresh_chat_information(target)
+                return 200, {}
+
+            try:
+                status, _ = self._run_remote_ui_route(apply_binding)
+            except sqlite3.Error as exc:
+                raise AgyError("未能保存新的 AGY 会话，请重试。") from exc
+            if status != 200:
+                raise AgyError("此聊天的 AGY 会话已变化，请重新发送。")
+            submitted_turn.update(pending)
+            return dict(zip(AGY_CHAT_SCOPE_FIELDS, run.scope)), agy_usage_owner(binding)
+
         def finish(active_client, answer, reason, error, result_unknown, terminal, claim_error):
             current_chat, current_turns, _ = self._chat_target_for_request(chat_id)
             owns = self._agy_run_for_chat(current_chat) is run
@@ -762,8 +839,6 @@ class AgySessionsMixin:
                     self.SetStatusText(claim_error)
                 return
             if run.terminal_rejected:
-                if active_client is not None:
-                    active_client.close()
                 if owns:
                     self._restore_after_rejected_agy_terminal(chat_id, current_chat, current_turns, run.saved_chat)
                 return
@@ -771,7 +846,7 @@ class AgySessionsMixin:
                 if owns:
                     self._agy_clients[chat_id] = active_client
                 else:
-                    active_client.close()
+                    threading.Thread(target=active_client.close, name="agy-close-retired-client", daemon=True).start()
             if owns:
                 if terminal:
                     current_turns[turn_idx].update(
@@ -799,12 +874,14 @@ class AgySessionsMixin:
                         turn["agy_partial_answer_md"] = answer
                     current_chat["native_history_status"] = error
                     current_chat["native_unresolved_turn"] = {"index": turn_idx, "message": error}
+                self._invalidate_agy_usage_summary(chat_id)
                 self._invalidate_remote_state_cache()
                 self._on_done(turn_idx, answer, error, model, "", chat_id, result_unknown=result_unknown)
-                self._refresh_agy_chat_information(current_chat)
+                self._refresh_chat_information(current_chat)
                 if error and self._visible_clear_owner() == chat_id:
                     self.SetStatusText(error)
         def work():
+            nonlocal durable_scope, usage_owner
             active_client = prepared_attachments.client if prepared_attachments is not None else client
             reason = error = ""
             result_unknown = False
@@ -826,6 +903,8 @@ class AgySessionsMixin:
                         return
                     if not self._call_after_if_alive(publish_claim):
                         return
+                if run.retired.is_set():
+                    return
                 workspace = validate_workspace(cwd)
                 # Idle ACP processes do not see work accepted by a separate terminal.
                 if prepared_attachments is not None and client is not None and client is not active_client:
@@ -837,14 +916,20 @@ class AgySessionsMixin:
                     if prepared_attachments is not None:
                         raise AgyError("用于检查附件的 AGY 连接已退出，请重新发送")
                     active_client = self._open_agy_client(
-                        workspace, session_id=session_id, owner=owner, native_identity=native_identity, chat_id=chat_id)
-                elif (active_client.session_id != session_id
+                        workspace, session_id=session_id, owner=owner, native_identity=native_identity,
+                        chat_id=chat_id if session_id else "")
+                elif session_id and (active_client.session_id != session_id
                       or active_client.native_owner(self._read_pair_id()) != owner
                       or (native_identity and self._agy_native_identity(active_client, session_id) != native_identity)):
                     raise AgyError("AGY 原会话归属已变化，请重新打开聊天")
-                else:
+                elif session_id:
                     active_client.check_original_session_busy(session_id)
-                run.client = active_client
+                with run.prompt_lock:
+                    if run.retired.is_set():
+                        return
+                    run.client = active_client
+                if not session_id:
+                    durable_scope, usage_owner = bind_new_session(active_client)
                 self._watch_agy_title(active_client, chat_id)
                 if settings:
                     active_options = active_client.options or options
@@ -857,11 +942,14 @@ class AgySessionsMixin:
                 attachments = (prepared_attachments.blocks if prepared_attachments is not None else
                                read_prompt_attachments(active_client.capabilities, turn["attachments"])
                                if settings and turn.get("attachments") else ())
-                run.prompt = active_client.begin_prompt(
-                    question, on_update, on_interaction, attachments=attachments,
-                )
+                with run.prompt_lock:
+                    if run.retired.is_set():
+                        return
+                    run.prompt = active_client.begin_prompt(
+                        question, on_update, on_interaction, attachments=attachments,
+                    )
                 reason = run.prompt.wait()
-                if reason in ("end_turn", "cancelled"):
+                if reason in ("end_turn", "cancelled") and not run.retired.is_set():
                     statistics = {"agy_usage_owner": usage_owner, "agy_prompt_usage": run.prompt.usage,
                                   "agy_usage_partial": run.prompt.request_count > 1}
                     if context is not None:
@@ -870,13 +958,19 @@ class AgySessionsMixin:
                         store, chat_id, run, durable_scope, revision,
                         submitted_turn, observed_ids, "".join(full), reason, pair_id, statistics,
                     )
-            except AgyError as exc:
+            except (AgyError, OSError, subprocess.SubprocessError) as exc:
                 result_unknown = isinstance(exc, AgyResultUnknown)
                 error = str(exc)
                 if active_client is not None:
                     active_client.close()
                     active_client = None
             finally:
+                if active_client is not None and (run.retired.is_set() or run.terminal_rejected):
+                    try:
+                        active_client.close()
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                    active_client = None
                 if reason in ("end_turn", "cancelled") and terminal is None and not run.terminal_rejected:
                     error = ("AGY 已完成，但本地保存未确认。" if reason == "end_turn"
                              else "AGY 已取消，但本地保存未确认。")
@@ -972,7 +1066,7 @@ class AgySessionsMixin:
             self._mark_chat_turns_dirty(chat_id, run.turn_idx)
             self._defer_chat_state_save()
             if context is not None:
-                self._refresh_agy_chat_information(chat)
+                self._refresh_chat_information(chat)
         for step in steps.values():
             self._append_agy_step(chat_id, run, *step)
         if delta:

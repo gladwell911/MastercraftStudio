@@ -16,9 +16,15 @@ Production uses separate `mc` and `mobile` users. The mobile password is the pai
 
 ## Usage and final answers
 
-State and history detail snapshots can carry `session_usage` with `stamp`, `revision`, `supported` and `tokens`. The feed-scoped `chat_session_usage` hint sends the same structure when the owner’s usage changes. `tokens: null` means unknown and `0` is a measured zero. Older payloads may omit `session_usage`. The `chat_information` command keeps the four-row `rows` contract and adds `detail_rows` in desktop order plus optional `session_total_tokens`.
+State and history detail snapshots can carry `session_usage` with `stamp`, `revision`, `supported` and `tokens`. The feed-scoped `chat_session_usage` hint sends the same structure when the owner’s usage changes. `tokens: null` means unknown and `0` is a measured zero. Older payloads may omit `session_usage`. The `chat_information` command returns `detail_rows` in desktop order plus optional `session_total_tokens`. Codex and Kimi return six detail rows. AGY returns eight detail rows. All three keep the legacy four-row `rows` projection. `chat_information_changed` refreshes the open view through the existing subscription, while `chat_session_usage` updates the chat header. A clear retires prior usage by chat revision, and AGY quota callbacks must match the current provider account.
 
 `execution_page_v3` marks completed public answers as `kind: final` and sends `message_id` when the canonical assistant identity is available. The identity map participates in freezing the snapshot. `answer_text` preserves original Markdown and can carry `answer_text_continuation` for the owner-bound `content_page` command, including completed legacy answers without a canonical ID. Typed `answer_preview` rows represent partial or unconfirmed answers.
+
+## Pending tool settings
+
+A negotiated V2 peer advertising `tool-settings-v1` accepts `tool_settings_get` and `tool_settings_set` for a selected chat. Requests and responses are scoped to the current computer and chat. GET returns the tool, options and effective settings. SET merges the supplied `settings` fields and returns the effective selection. MC validates fields against the desktop catalog and stores the pending selection separately from desktop tool defaults and already accepted turns. Compatible older peers retain their existing controls.
+
+New chats initiated on either client inherit the selected desktop’s tool defaults. An unchanged effective Codex selection allows a follow-up in the active turn. A change queues an independent turn. When a cold legacy catalog is needed before an independent launch, MC can reject without accepting the send; RC retains the draft and attachment references and permits a later retry.
 
 ## Chat attachments
 

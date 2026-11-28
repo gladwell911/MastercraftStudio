@@ -7,14 +7,16 @@ import subprocess
 from tempfile import TemporaryDirectory
 import time
 
-from agy_acp import AGY_MODEL_ID, find_agy_executable
+from agy_acp import AGY_MODEL_ID, AgyAcpClient, AgyError, find_agy_executable
 from chat_information import format_quota_reset_time
+from context_usage import cache_token_counts, format_cache_hit
 
 
 AGY_QUOTA_WINDOWS = {
-    ("Gemini Models", "Weekly Limit Remaining"): "周限额",
-    ("Gemini Models", "Five Hour Limit Remaining"): "5 小时限额",
+    ("Gemini Models", "Weekly Limit Remaining"): "Gemini 周限额",
+    ("Gemini Models", "Five Hour Limit Remaining"): "Gemini 5 小时限额",
     ("Claude and GPT models", "Weekly Limit Remaining"): "Claude 和 GPT 共用周限额",
+    ("Claude and GPT models", "Five Hour Limit Remaining"): "Claude 和 GPT 共用 5 小时限额",
 }
 AGY_QUOTA_MAX_AGE_SECONDS = 60
 
@@ -30,7 +32,7 @@ def agy_context_tokens(update: dict) -> list[int] | None:
     return None
 
 
-def agy_session_rows(chat: dict, turns: list[dict]) -> list[str]:
+def _agy_session_measurements(chat: dict, turns: list[dict]) -> tuple:
     owner = agy_usage_owner(chat)
     context = None
     settled = {}
@@ -49,30 +51,76 @@ def agy_session_rows(chat: dict, turns: list[dict]) -> list[str]:
         if key not in settled or usage:
             settled[key] = (usage, bool(turn.get("agy_usage_partial")))
 
-    current = next(reversed(settled.values()))[0] if settled else None
+    return context, settled.values()
 
-    def count(usage, field):
-        value = usage.get(field) if isinstance(usage, dict) else None
-        return value if type(value) is int and value >= 0 else None
 
-    def total(field, unit=""):
-        counts = [value for usage, _ in settled.values() if (value := count(usage, field)) is not None]
-        if not counts:
-            return "暂不可用"
-        value = f"{sum(counts):,}{unit}"
-        if len(counts) < len(settled) or any(partial for _, partial in settled.values()):
-            return f"完整累计暂不可用（已记录 {value}）"
-        return value
+def _usage_count(usage, field):
+    value = usage.get(field) if isinstance(usage, dict) else None
+    return value if type(value) is int and value >= 0 else None
 
-    context_text = f"{context[0]:,} / {context[1]:,} token" if context is not None else "暂不可用"
-    last_hit = count(current, "cachedReadTokens")
-    last_text = f"{last_hit:,} token" if last_hit is not None else "暂不可用"
+
+def _session_total(settled):
+    counts = [_usage_count(usage, "totalTokens") for usage, _ in settled]
+    known = [count for count in counts if count is not None]
+    if not known:
+        return None, False
+    complete = len(known) == len(counts) and not any(partial for _, partial in settled)
+    return sum(known), complete
+
+
+def agy_session_total_tokens(chat: dict, turns: list[dict]) -> int | None:
+    _, settled = _agy_session_measurements(chat, turns)
+    total, complete = _session_total(settled)
+    return total if complete else None
+
+
+def _total_text(value, complete):
+    if value is None:
+        return "暂不可用"
+    return str(value) if complete else f"完整累计暂不可用（已记录 {value}）"
+
+
+def _cache_hit_text(hits, input_tokens):
+    counts = cache_token_counts(input_tokens, hits)
+    if counts and input_tokens > 0:
+        return f"{format_cache_hit(counts)}（{hits} token）"
+    return f"{hits} token" if hits is not None else "暂不可用"
+
+
+def _agy_total_cache_hit(settled):
+    hits = [_usage_count(usage, "cachedReadTokens") for usage, _ in settled]
+    known = [hit for hit in hits if hit is not None]
+    if not known:
+        return "暂不可用"
+    inputs = [_usage_count(usage, "inputTokens") for usage, _ in settled]
+    total_hit = sum(known)
+    complete = (not any(partial for _, partial in settled)
+                and all(cache_token_counts(value, hit) for value, hit in zip(inputs, hits)))
+    if not complete:
+        return _total_text(f"{total_hit} token", False)
+    return _cache_hit_text(total_hit, sum(inputs))
+
+
+def agy_session_rows(chat: dict, turns: list[dict]) -> list[str]:
+    return agy_session_usage_summary(chat, turns)[0]
+
+
+def agy_context_usage_row(context):
+    value = f"已用 {context[0] / context[1]:.1%}（{context[0]} / {context[1]} token）" if context is not None else "暂不可用"
+    return f"当前上下文：{value}"
+
+
+def agy_session_usage_summary(chat: dict, turns: list[dict]) -> tuple[list[str], int | None]:
+    context, settled = _agy_session_measurements(chat, turns)
+    current = next(reversed(settled))[0] if settled else None
+    total, complete = _session_total(settled)
+    current_hit = _cache_hit_text(_usage_count(current, "cachedReadTokens"), _usage_count(current, "inputTokens"))
     return [
-        f"当前上下文：{context_text}",
-        f"会话累计 token：{total('totalTokens')}",
-        f"当前缓存命中：{last_text}",
-        f"累计缓存命中：{total('cachedReadTokens', ' token')}",
-    ]
+        agy_context_usage_row(context),
+        f"会话累计 token：{_total_text(total, complete)}",
+        f"当前缓存命中：{current_hit}",
+        f"累计缓存命中：{_agy_total_cache_hit(settled)}",
+    ], total if complete else None
 
 
 def read_agy_quota() -> tuple[str, dict, float]:
@@ -115,24 +163,53 @@ def read_agy_quota() -> tuple[str, dict, float]:
     return ("查询失败" if result.returncode else "暂不可用"), {}, observed_at
 
 
+def read_agy_quota_account() -> tuple[str, str] | None:
+    """Identify the current local ACP login without opening a session."""
+    executable = find_agy_executable()
+    if not executable:
+        return None
+    try:
+        with TemporaryDirectory(prefix="mc-agy-quota-account-") as cwd:
+            client = AgyAcpClient(executable, cwd)
+            try:
+                client.initialize()
+                metadata = client.initialization.get("_meta") or {}
+                if isinstance(metadata.get("accountId"), str) and metadata["accountId"].strip():
+                    return client.native_account(), client.native_storage()
+            finally:
+                client.close()
+    except (AgyError, OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def agy_quota_expired(result: tuple[str, dict, float]) -> bool:
+    return time.monotonic() - result[2] >= AGY_QUOTA_MAX_AGE_SECONDS
+
+
 def agy_quota_rows(result: tuple[str, dict, float] | None) -> list[str]:
-    rows = ["AGY 额度来源：查询时的本机 AGY 账号"]
-    error, quota, observed_at = result if result is not None else ("查询中", {}, time.monotonic())
-    if time.monotonic() - observed_at >= AGY_QUOTA_MAX_AGE_SECONDS:
+    rows = []
+    error, quota, _ = result if result is not None else ("查询中", {}, 0)
+    if result is not None and agy_quota_expired(result):
         error = "已过期"
-    for label in AGY_QUOTA_WINDOWS.values():
+    for (_, window), label in AGY_QUOTA_WINDOWS.items():
         if error:
             rows.append(f"{label}：{error}")
             continue
         remaining, raw_reset = quota.get(label, (None, None))
         reset = None
         try:
-            value = datetime.fromisoformat(raw_reset.replace("Z", "+00:00")) if raw_reset else None
-            if value is not None and value.tzinfo is not None and value > datetime.fromtimestamp(0, timezone.utc):
-                if value < datetime.now(timezone.utc):
-                    rows.append(f"{label}：已过期")
+            value = datetime.fromisoformat(raw_reset.replace("Z", "+00:00")) if isinstance(raw_reset, str) else None
+            if value is not None and value.tzinfo is not None:
+                epoch = datetime.fromtimestamp(0, timezone.utc)
+                if value <= epoch and remaining is not None and float(remaining[:-1]) == 100:
+                    rows.append(f"{label}：剩余 100%，尚未使用（未开始计时）")
                     continue
-                reset = format_quota_reset_time(raw_reset)
+                if value > epoch:
+                    if value <= datetime.now(timezone.utc):
+                        rows.append(f"{label}：已过期")
+                        continue
+                    reset = format_quota_reset_time(raw_reset, relative_day=window == "Five Hour Limit Remaining")
         except (ValueError, OverflowError, OSError):
             pass
         remaining = f"剩余 {remaining}" if remaining is not None else "剩余量暂不可用"
