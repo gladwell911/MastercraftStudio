@@ -119,7 +119,7 @@ def persisted_agy_queue(frame, monkeypatch, tmp_path, request):
     monkeypatch.setattr(frame, "_open_agy_client", lambda *_a, **_kw: client)
     monkeypatch.setattr(frame, "_watch_agy_title", lambda *_: None)
     monkeypatch.setattr(frame, "_agy_config_for_tool_settings", lambda _options, settings: settings)
-    monkeypatch.setattr(frame, "_refresh_agy_chat_information", lambda *_: None)
+    monkeypatch.setattr(frame, "_refresh_chat_information", lambda *_: None)
 
     def cleanup():
         frame._closing = True

@@ -55,6 +55,11 @@ NATIVE_CHAT_FIELDS = (
     "native_notification_baseline", "native_unresolved_turn",
 )
 
+AGY_CLEAR_BINDING_FIELDS = (
+    "agy_session_id", "agy_native_owner", "agy_handoff_source_id",
+    *(field for field in NATIVE_CHAT_FIELDS if field != "native_cwd"),
+)
+
 TITLE_FIELDS = ("title", "title_source", "title_manual", "title_updated_at", "title_revision")
 
 

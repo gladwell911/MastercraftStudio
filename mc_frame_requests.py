@@ -16,6 +16,7 @@ from openclaw_client import DEFAULT_OPENCLAW_SESSION_KEY, is_openclaw_model
 from pathlib import Path
 
 from native_history import CODEX_STORAGE_FIELDS, NATIVE_CHAT_FIELDS
+from mc_frame_tool_settings import effective_tool_settings
 
 import mc_frame_bindings as bindings
 
@@ -439,9 +440,6 @@ class ChatRequestsMixin:
         if self._clear_pending_for(owner):
             return False
         target, turns, current = self._chat_target_for_request(owner)
-        if isinstance(target, dict) and target.get("model") == AGY_MODEL_ID:
-            self.SetStatusText("请新建 AGY 聊天以开始新的上下文")
-            return False
         store = getattr(self, "chat_store", None)
         if (not isinstance(target, dict) or store is None
                 or not callable(getattr(store, "begin_clear_operation", None))):
@@ -525,11 +523,12 @@ class ChatRequestsMixin:
             else:
                 self.SetStatusText("已清空上下文")
 
-    def _clear_context_and_start_new_chat(self, auto_resend_first: bool = False, *, request_id: str = "") -> bool:
+    def _clear_context_and_start_new_chat(self, auto_resend_first: bool = False, *, request_id: str = "",
+                                          respect_history: bool = True) -> bool:
         if getattr(self, "_closing", False) or not self.new_chat_button.IsEnabled():
             return False
         visible_history_id = str(getattr(self, "view_history_id", "") or "").strip()
-        if getattr(self, "view_mode", "") == "history" and visible_history_id:
+        if respect_history and getattr(self, "view_mode", "") == "history" and visible_history_id:
             current_ids = {str(self.active_chat_id or "").strip(), str(self.current_chat_id or "").strip()}
             current_ids.discard("")
             if visible_history_id not in current_ids:
@@ -593,6 +592,7 @@ class ChatRequestsMixin:
         self._pending_context_usage_by_turn = {}
         self._codex_early_context_usage_owner = {}
         self._current_chat_state["id"] = self.active_chat_id
+        self._clear_agy_chat_runtime(self._current_chat_state)
         self._current_chat_state["turns"] = self.active_session_turns
         self._current_chat_state["updated_at"] = now
         self._current_chat_state["openclaw_session_key"] = self.active_openclaw_session_key
@@ -606,6 +606,8 @@ class ChatRequestsMixin:
         self._current_chat_state["claudecode_session_id"] = self.active_claudecode_session_id
         self._current_chat_state["context_usage"] = None
         self._current_chat_state["execution_steps"] = []
+        if self._current_chat_state.get("model") == AGY_MODEL_ID:
+            self._refresh_chat_information(self._current_chat_state)
         if self._visible_clear_owner() == owner and not getattr(self, "_closing", False):
             self._answer_list_tail_notice = "以开启新会话"
             self._answer_list_tail_notice_chat_id = owner
@@ -627,6 +629,15 @@ class ChatRequestsMixin:
             target, turns, _is_current = self._chat_target_for_request(chat_id)
             if not isinstance(target, dict):
                 raise KeyError("CHAT_NOT_FOUND")
+            if target.get("model") == AGY_MODEL_ID:
+                summary = copy.deepcopy({key: value for key, value in target.items()
+                                         if key not in {"turns", "execution_steps"}})
+                return store.begin_clear_operation(
+                    chat_id, idempotency_key=request_id, pair_id=pair_id, pending_chat=summary,
+                    pending_turns=copy.deepcopy(turns) if _is_current or "turns" in target else None,
+                    expected_revision=ChatStore._clear_revision_value(summary.get("revision")),
+                    allow_new_owner=_is_current,
+                )
             store.upsert_chat(target)
             store.replace_turns(chat_id, turns)
         return store.begin_clear_operation(chat_id, idempotency_key=request_id, pair_id=pair_id)
@@ -684,7 +695,8 @@ class ChatRequestsMixin:
         snapshot = copy.deepcopy(persisted.get("snapshot"))
         if not isinstance(snapshot, dict) or payload != snapshot or not ChatStore._eligible_clear_payload(snapshot):
             return False
-        if owner not in {str(self.active_chat_id or "").strip(), str(self.current_chat_id or "").strip()}:
+        if (owner not in {str(self.active_chat_id or "").strip(), str(self.current_chat_id or "").strip()}
+                or (snapshot.get("model") == AGY_MODEL_ID and self._visible_clear_owner() != owner)):
             return self._submit_clear_snapshot_offscreen(persisted, snapshot)
         if store.claim_clear_resend_dispatch(op_id, chat_id=owner, revision=revision) is None:
             return False
@@ -697,10 +709,13 @@ class ChatRequestsMixin:
             self._clear_resend_operation_id = op_id
             self._clear_resend_revision = revision
             self._pending_input_attachments = []
+            settings_args = {}
+            if (snapshot.get("model") or self._current_chat_state.get("model")) == AGY_MODEL_ID:
+                settings_args["_tool_settings"] = self._clear_agy_resend_settings(self._current_chat_state, snapshot)
             ok, _message = self._submit_question(
                 str(snapshot.get("question") or "").strip() or str(snapshot.get("text") or "").strip(), source="local",
                 model=str(snapshot.get("model") or "") or None,
-                chat_id=owner,
+                chat_id=owner, **settings_args,
             )
             if ok:
                 target = self._current_chat_state if owner in {self.active_chat_id, self.current_chat_id} else self._find_archived_chat(owner)
@@ -726,6 +741,12 @@ class ChatRequestsMixin:
         if not ok:
             store.transition_clear_operation(op_id, "resend_blocked", failure_code="PROVIDER_REJECTED")
         return bool(ok)
+
+    def _clear_agy_resend_settings(self, chat, snapshot):
+        selected = self._saved_chat_tool_settings(chat, "agy") or snapshot.get("tool_settings")
+        if not selected:
+            return None
+        return effective_tool_settings("agy", self._tool_settings_options("agy", chat=chat), selected)
 
     def _submit_clear_snapshot_offscreen(self, operation: dict, snapshot: dict, *, preclaimed=False) -> bool:
         """Dispatch without changing the visible chat, selection, or draft."""
@@ -755,6 +776,8 @@ class ChatRequestsMixin:
         turn.update({"question": question, "answer_md": REQUESTING_TEXT, "model": model,
                      "attachments": attachments, "created_at": bindings.app.time.time(),
                      "clear_operation_id": op_id, "clear_revision": revision})
+        if model == AGY_MODEL_ID and (settings := self._clear_agy_resend_settings(target, snapshot)):
+            turn["tool_settings"] = settings
         turns = target.setdefault("turns", [])
         if not isinstance(turns, list):
             turns = []
@@ -771,7 +794,7 @@ class ChatRequestsMixin:
         self._mark_chat_turns_dirty(owner, turn_idx)
         self._defer_chat_state_save()
         worker_question = question
-        if attachments and not is_codex_model(model) and not is_kimi_model(model):
+        if attachments and model != AGY_MODEL_ID and not is_codex_model(model) and not is_kimi_model(model):
             context = self._build_cli_attachment_context(attachments)
             worker_question = f"{question}\n\n{context}".strip() if question else context
         try:
@@ -779,6 +802,8 @@ class ChatRequestsMixin:
                 self._start_codex_worker_for_turn(owner, turn_idx, question, model)
             elif is_kimi_model(model):
                 self._start_kimi_worker_for_turn(owner, turn_idx, question, model)
+            elif model == AGY_MODEL_ID:
+                self._start_agy_worker_for_turn(owner, turn_idx, question, model)
             elif is_claudecode_model(model):
                 self._start_claudecode_worker_for_turn(
                     owner, turn_idx, worker_question,
@@ -932,13 +957,10 @@ class ChatRequestsMixin:
             return "unavailable"
         current_ids = {str(self.active_chat_id or "").strip(), str(self.current_chat_id or "").strip()}
         current_ids.discard("")
-        target, _, _ = self._chat_target_for_request(target_id)
-        if isinstance(target, dict) and target.get("model") == AGY_MODEL_ID:
-            return "unavailable"
         if target_id in current_ids:
             try:
                 cleared = self._clear_context_and_start_new_chat(
-                    auto_resend_first=auto_resend_first, request_id=request_id
+                    auto_resend_first=auto_resend_first, request_id=request_id, respect_history=False,
                 )
             except TypeError as exc:
                 if "unexpected keyword argument" not in str(exc):
@@ -985,12 +1007,15 @@ class ChatRequestsMixin:
         if self._visible_clear_owner() == chat_id:
             self._invalidate_answer_mouse_gesture()
         self._retire_kimi_chat_runtime(chat, str(chat.get("kimi_session_id") or "").strip())
+        self._clear_agy_chat_runtime(chat)
         self._clear_codex_context_usage_for_thread_change(chat)
         if chat.get("codex_thread_id"):
             for field in (*CODEX_STORAGE_FIELDS, *NATIVE_CHAT_FIELDS):
                 chat.pop(field, None)
         chat["id"] = str(chat.get("id") or chat_id or "").strip()
         chat["turns"] = []
+        if "turn_count" in chat:
+            chat["turn_count"] = 0
         chat["updated_at"] = updated_at
         chat["openclaw_session_key"] = DEFAULT_OPENCLAW_SESSION_KEY
         chat["openclaw_session_id"] = ""
@@ -1015,6 +1040,8 @@ class ChatRequestsMixin:
         chat["claudecode_session_id"] = ""
         chat["context_usage"] = None
         chat["execution_steps"] = []
+        if chat.get("model") == AGY_MODEL_ID:
+            self._refresh_chat_information(chat)
 
     def _prompt_and_create_named_chat(self) -> bool:
         if not self.new_chat_button.IsEnabled():
