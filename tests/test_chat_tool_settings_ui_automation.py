@@ -50,13 +50,14 @@ def choose_menu(menu, label):
     menu.ProcessEvent(wx.CommandEvent(wx.wxEVT_MENU, item.GetId()))
 
 
-def test_new_codex_chat_inherits_desktop_selection_after_restart(frame, monkeypatch, wait_for_wx):
+@pytest.mark.parametrize(("speed", "label"), [("fast", "快速"), ("flex", "Flex")])
+def test_new_codex_chat_inherits_desktop_selection_after_restart(frame, monkeypatch, wait_for_wx, speed, label):
     catalog = {
         "models": [
             {"model": "sol", "displayName": "Sol"},
             {"model": "astra", "displayName": "Astra",
              "supportedReasoningEfforts": [{"reasoningEffort": "high"}],
-             "additionalSpeedTiers": ["fast"]},
+             "serviceTiers": [{"id": "fast", "name": "Fast"}, {"id": "flex", "name": "Flex"}]},
         ],
         "modes": [{"mode": "plan"}],
         "default_model": "sol",
@@ -68,7 +69,7 @@ def test_new_codex_chat_inherits_desktop_selection_after_restart(frame, monkeypa
     wait_for_wx(lambda: "Astra" in frame.model_combo.GetItems(), "Codex model catalog")
 
     choose(frame.model_combo, "Astra")
-    choose(frame.codex_speed_combo, "快速")
+    choose(frame.codex_speed_combo, label)
     choose_menu(frame._tool_mode_menu, "计划模式")
 
     event = wx.CommandEvent(wx.wxEVT_BUTTON, frame.new_chat_button.GetId())
@@ -76,13 +77,19 @@ def test_new_codex_chat_inherits_desktop_selection_after_restart(frame, monkeypa
     frame.new_chat_button.GetEventHandler().ProcessEvent(event)
     assert frame.model_combo.GetStringSelection() == "Astra"
     assert frame.reasoning_combo.GetStringSelection() == "高"
-    assert frame.codex_speed_combo.GetStringSelection() == "快速"
+    assert frame.codex_speed_combo.GetStringSelection() == label
     assert any(item.IsChecked() and item.GetItemLabelText() == "计划模式"
                for item in frame._tool_mode_menu.GetMenuItems())
 
     frame._load_state()
     assert frame.model_combo.GetStringSelection() == "Astra"
-    assert frame.codex_speed_combo.GetStringSelection() == "快速"
+    assert frame.codex_speed_combo.GetStringSelection() == label
+    started = []
+    monkeypatch.setattr(frame, "_start_codex_worker_for_turn",
+                        lambda _owner, index, *_args: started.append(frame.active_session_turns[index]))
+    monkeypatch.setattr(frame, "_schedule_first_question_auto_title", lambda *_: None)
+    assert frame._remote_api_message_ui({"chat_id": frame.active_chat_id, "text": "Check speed"})[0] == 200
+    assert started[0]["tool_settings"]["speed"] == speed
 
 
 def test_remote_kimi_chat_inherits_desktop_defaults_and_keeps_its_own_unsent_selection(
@@ -640,6 +647,80 @@ def test_remote_codex_speed_change_queues_with_snapshot(frame, monkeypatch, wait
     frame._save_state()
     wait_for_wx_main_loop(lambda: len(started) == 2, "queued remote worker")
     assert started == [("first", "standard"), ("second", "fast")]
+
+
+def test_cold_legacy_tool_settings_follow_latest_answer_through_partial_save_and_send(frame, monkeypatch):
+    frame._apply_codex_settings_catalog({
+        "models": [{"model": "sol"}, {"model": "astra",
+            "supportedReasoningEfforts": [{"reasoningEffort": "high"}],
+            "serviceTiers": [{"id": "flex", "name": "Flex"}]}],
+        "modes": [{"mode": "plan"}], "default_model": "sol",
+    }, "")
+    old = {"id": "old-settings", "model": DEFAULT_CODEX_MODEL, "title": "Old"}
+    legacy = {"tool": "codex", "model": "astra", "effort": "high", "speed": "flex", "mode": "plan"}
+    frame.chat_store.upsert_chat(old)
+    frame.chat_store.replace_turns(old["id"], [
+        {"question": "Prior", "answer_md": "Done", "request_status": "done", "tool_settings": legacy},
+        {"question": "No preference in this row", "answer_md": "Done", "request_status": "done"},
+    ])
+    frame.archived_chats = frame.chat_store.list_chat_summaries()
+    owner = {"chat_id": old["id"]}
+    assert frame._remote_api_tool_settings_get_ui(owner)[1]["settings"] == {
+        key: legacy[key] for key in ("model", "effort", "speed", "mode")
+    }
+    dispatched = []
+    monkeypatch.setattr(frame, "_start_codex_worker_for_turn",
+                        lambda chat_id, turn_idx, *_args: dispatched.append(frame._find_archived_chat(chat_id)["turns"][turn_idx]))
+    assert frame._remote_api_message_ui({**owner, "text": "Legacy settings"})[0] == 200
+    assert dispatched[-1]["tool_settings"]["model"] == "astra"
+    assert dispatched[-1]["tool_settings"]["speed"] == "flex"
+    assert frame._remote_api_tool_settings_set_ui({**owner, "settings": {"mode": "default"}})[1]["settings"] == {
+        "model": "astra", "effort": "high", "speed": "flex", "mode": "default",
+    }
+    assert frame._show_history_chat(old["id"], focus_answer_list=False)
+    assert frame.codex_speed_combo.GetStringSelection() == "Flex"
+
+
+def test_remote_send_waits_for_cold_catalog_and_falls_back_from_stale_inherited_fields(
+    frame, monkeypatch, wait_for_wx,
+):
+    catalog_started = threading.Event()
+    release = threading.Event()
+    def catalog(_client):
+        catalog_started.set()
+        if not release.wait(3):
+            raise RuntimeError("test catalog blocked")
+        return {"models": [{"model": "available", "displayName": "Available",
+                "defaultReasoningEffort": "medium",
+                "supportedReasoningEfforts": [{"reasoningEffort": "medium"}]}],
+                "modes": [], "default_model": "available"}
+    monkeypatch.setattr("mc_frame_tool_settings.CodexAppServerClient.read_tool_settings_catalog", catalog)
+    frame.chat_store.set_meta("tool-defaults:codex", json.dumps({
+        "model": "retired", "effort": "retired", "speed": "fast",
+    }))
+    owner = {"chat_id": "cold-catalog", "model": DEFAULT_CODEX_MODEL}
+    assert frame._remote_api_new_chat_ui(owner)[0] == 200
+    dispatched = []
+    notices = []
+    monkeypatch.setattr(frame, "_broadcast_remote_event", notices.append)
+    monkeypatch.setattr(frame, "_start_codex_worker_for_turn",
+                        lambda _owner, index, *_args: dispatched.append(frame.active_session_turns[index]))
+    status, unavailable = frame._remote_api_message_ui({"chat_id": owner["chat_id"], "text": "One"})
+    release.set()
+    assert status >= 400
+    assert "工具目录" in unavailable["message"]
+    assert not dispatched
+    assert catalog_started.wait(1)
+    wait_for_wx(lambda: frame.model_combo.GetStringSelection() == "Available", "live Codex catalog")
+    assert "已改用当前工具目录的默认值" in frame.GetStatusBar().GetStatusText()
+    status, effective = frame._remote_api_tool_settings_get_ui(owner)
+    assert status == 200 and "已改用当前工具目录的默认值" in effective["message"]
+    assert frame._remote_api_message_ui({"chat_id": owner["chat_id"], "text": "One"})[0] == 200
+    assert dispatched[0]["tool_settings"]["model"] == "available"
+    assert dispatched[0]["tool_settings"]["effort"] == "medium"
+    assert dispatched[0]["tool_settings"]["speed"] == "standard"
+    assert any(event.get("type") == "status" and event.get("chat_id") == owner["chat_id"]
+               and "已改用当前工具目录的默认值" in event.get("text", "") for event in notices)
 
 
 def test_remote_archived_kimi_preserves_fifo_when_settings_return_to_active_values(

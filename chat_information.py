@@ -127,10 +127,13 @@ class ChatInformationSubscriptions:
         if previous is not None and previous["chat_id"] == chat_id and previous["generation"] == generation:
             subscription["sent"] = previous.get("sent")
         self.subscriptions[key] = subscription
+        if owner[1] == AGY_MODEL_ID:
+            self.request(*owner, context_only=bool(body.get("context_only")))
         result = self.snapshot(*owner, subscription)
         if subscription.get("sent") is None:
             subscription["sent"] = (tuple(result["identity"]), result["owner_generation"], result["revision"])
-        self.request(*owner, context_only=bool(body.get("context_only")))
+        if owner[1] != AGY_MODEL_ID:
+            self.request(*owner, context_only=bool(body.get("context_only")))
         return 200, result
 
     def changed(self, chat):

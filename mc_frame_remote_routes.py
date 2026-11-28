@@ -33,8 +33,10 @@ from mc_frame_settings import (
 from mc_frame_tool_settings import (
     KIMI_PERMISSIONS,
     TOOL_SETTING_FIELDS,
+    ToolSettingsUnavailable,
     effective_tool_settings,
     tool_for_route,
+    tool_settings_fallback_notice,
 )
 
 import mc_frame_bindings as bindings
@@ -89,7 +91,7 @@ class RemoteRoutesMixin:
             owner = self._chat_information_identity(chat, model)
         else:
             owner = self._information_cache_owner(chat, provider) if provider else ()
-        tokens = self._session_total_tokens(chat, model) if provider else None
+        tokens = self._session_total_tokens(chat, model, revision=revision) if provider else None
         key = (revision, provider, owner, tokens)
         records = getattr(self, "_remote_session_usage_records", None)
         if records is None:
@@ -839,7 +841,10 @@ class RemoteRoutesMixin:
         if not isinstance(target, dict):
             return 404, {"accepted": False, "error": "找不到此电脑上的聊天"}
         _, turns, _ = self._chat_target_for_request(chat_id)
-        settings = self._remote_submission_tool_settings(target, model)
+        try:
+            settings, _ = self._remote_submission_tool_settings(target, model, turns or None)
+        except ToolSettingsUnavailable as exc:
+            return 409, {"accepted": False, "error": str(exc)}
         agy_queued = False
         if model == AGY_MODEL_ID:
             try:
@@ -937,11 +942,14 @@ class RemoteRoutesMixin:
         if model == AGY_MODEL_ID:
             owner = preview_chat["id"]
             _, turns, _ = self._chat_target_for_request(owner)
-            settings = self._remote_submission_tool_settings(preview_chat, model)
             try:
-                independent = text not in {"/stop", "/reply"} and self._remote_agy_question_will_queue(
-                    preview_chat, turns, settings,
-                )
+                independent = False
+                if text not in {"/stop", "/reply"}:
+                    settings, _ = self._remote_submission_tool_settings(preview_chat, model, turns or None)
+                    independent = self._remote_agy_question_will_queue(preview_chat, turns, settings)
+            except ToolSettingsUnavailable as exc:
+                if not payload.get("expected_native_turn_id"):
+                    return 409, {"accepted": False, "chat_id": owner, "message": str(exc)}
             except AgyError as exc:
                 return 409, {"accepted": False, "chat_id": owner, "message": str(exc)}
             if not independent:
@@ -1808,7 +1816,7 @@ class RemoteRoutesMixin:
         }
 
     def _remote_tool_settings_selection(self, chat, turns, route, tool):
-        selected, _ = self._chat_tool_settings_selection({**chat, "turns": turns}, tool)
+        selected, _ = self._chat_tool_settings_selection(chat, tool, turns or None)
         if tool == "codex":
             config = codex_cli_config_for_model(route)
             selected.setdefault("model", config.get("model"))
@@ -1879,7 +1887,10 @@ class RemoteRoutesMixin:
             }
         selected = self._remote_tool_settings_selection(chat, turns, route, tool)
         effective = effective_tool_settings(tool, options, selected)
-        return 200, self._remote_tool_settings_body(owner, tool, options, effective)
+        body = self._remote_tool_settings_body(owner, tool, options, effective)
+        if notice := tool_settings_fallback_notice(tool, selected, effective):
+            body["message"] = notice
+        return 200, body
 
     def _remote_api_tool_settings_set_ui(self, payload):
         target, error = self._remote_tool_settings_target(payload)

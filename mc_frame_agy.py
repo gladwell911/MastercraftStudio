@@ -543,7 +543,7 @@ class AgySessionsMixin:
                     self.SetStatusText(f"无法读取 AGY 模型目录：{error}")
                 else:
                     selected = {key: value for key, value in self._pending_tool_settings().items() if value}
-                    self._refresh_tool_setting_choices(dict(selected, **self._restored_tool_settings))
+                    self._refresh_tool_setting_choices(dict(selected, **self._restored_tool_settings), notify_fallback=True)
                     self._restored_tool_settings = {}
 
         def read():
@@ -834,8 +834,6 @@ class AgySessionsMixin:
                     self.SetStatusText(claim_error)
                 return
             if run.terminal_rejected:
-                if active_client is not None:
-                    active_client.close()
                 if owns:
                     self._restore_after_rejected_agy_terminal(chat_id, current_chat, current_turns, run.saved_chat)
                 return
@@ -843,7 +841,7 @@ class AgySessionsMixin:
                 if owns:
                     self._agy_clients[chat_id] = active_client
                 else:
-                    active_client.close()
+                    threading.Thread(target=active_client.close, name="agy-close-retired-client", daemon=True).start()
             if owns:
                 if terminal:
                     current_turns[turn_idx].update(
@@ -961,6 +959,12 @@ class AgySessionsMixin:
                     active_client.close()
                     active_client = None
             finally:
+                if active_client is not None and (run.retired.is_set() or run.terminal_rejected):
+                    try:
+                        active_client.close()
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                    active_client = None
                 if reason in ("end_turn", "cancelled") and terminal is None and not run.terminal_rejected:
                     error = ("AGY 已完成，但本地保存未确认。" if reason == "end_turn"
                              else "AGY 已取消，但本地保存未确认。")

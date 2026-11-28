@@ -39,6 +39,7 @@ for line in sys.stdin:
         result = {
             "protocolVersion": 1,
             "agentInfo": {"name": "agy", "version": "1.5.19"},
+            "_meta": {"accountId": "local-fixture-account", "storageId": "local-fixture-storage"},
             "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"resume": {}}},
         }
     elif method in {"session/new", "session/resume", "session/load"}:

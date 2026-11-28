@@ -11,7 +11,7 @@ def test_agy_native_quota_reports_partial_fields_and_expiration(monkeypatch):
     stdout = (
         f"Gemini Models\tWeekly Limit Remaining\t98%\t{reset}\n"
         "Gemini Models\tFive Hour Limit Remaining\t99%\t\n"
-        "Claude and GPT models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z\n"
+        "Claude and GPT models\tWeekly Limit Remaining\t100%\t1969-12-31T23:59:59Z\n"
         "Claude and GPT models\tFive Hour Limit Remaining\t10%\t1970-01-01T00:00:00Z\n"
     )
     monkeypatch.setattr(agy_information, "find_agy_executable", lambda: "agy")

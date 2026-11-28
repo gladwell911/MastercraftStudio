@@ -114,6 +114,10 @@ class ChatStoreSchemaMixin:
                     ON chats(pinned, updated_at DESC, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_turns_chat
                     ON turns(chat_id, turn_index);
+                CREATE INDEX IF NOT EXISTS idx_turns_tool_settings
+                    ON turns(chat_id, json_extract(payload_json, '$.tool_settings.tool'), turn_index DESC)
+                    WHERE CASE WHEN json_valid(payload_json)
+                          THEN json_extract(payload_json, '$.tool_settings.tool') IS NOT NULL END;
                 CREATE INDEX IF NOT EXISTS idx_execution_chat_turn
                     ON execution_steps(chat_id, turn_idx, step_index);
                 CREATE TABLE IF NOT EXISTS canonical_turns (

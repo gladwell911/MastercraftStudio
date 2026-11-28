@@ -13,6 +13,7 @@ from codex_client import (
     CodexAppServerClient,
     codex_cli_config_for_model,
     is_codex_model,
+    normalize_codex_service_tier,
 )
 from kimi_server_client import KimiServerClient, is_kimi_model, kimi_model_to_server_alias
 from mc_frame_settings import VISIBLE_MODEL_IDS
@@ -31,6 +32,16 @@ TOOL_SETTING_FIELDS = {
     "agy": ("model", "effort", "mode"),
     "kimi": ("model", "effort", "mode", "permission"),
 }
+
+
+class ToolSettingsUnavailable(ValueError):
+    pass
+
+
+def tool_settings_fallback_notice(tool, selected, effective):
+    if any(selected.get(key) and selected[key] != effective.get(key) for key in TOOL_SETTING_FIELDS.get(tool, ())):
+        return "部分已保存的工具设置已不可用，已改用当前工具目录的默认值。"
+    return ""
 
 
 def tool_for_route(model):
@@ -228,7 +239,7 @@ class ChatToolSettingsMixin:
             chat["chat_tool_settings"]["explicit"] = True
         if tool == "codex" and defaults.get("speed"):
             effective = effective_tool_settings(tool, self._tool_settings_options(tool, chat=chat), defaults)
-            self._set_codex_service_tier_for_chat(chat, effective["speed"])
+            chat["codex_service_tier"] = normalize_codex_service_tier(effective["speed"])
         if tool == "agy" and defaults:
             chat["agy_desktop_settings"] = True
 
@@ -239,11 +250,22 @@ class ChatToolSettingsMixin:
             return pending
         return None
 
-    def _chat_tool_settings_selection(self, chat, tool):
-        pending = self._saved_chat_tool_settings(chat, tool)
-        last_turn = next((turn["tool_settings"] for turn in reversed((chat or {}).get("turns") or [])
+    def _last_chat_tool_settings(self, chat, tool, turns=None):
+        if turns is None:
+            turns = (chat or {}).get("turns")
+        if isinstance(turns, list):
+            return next((turn["tool_settings"] for turn in reversed(turns)
                           if isinstance(turn, dict) and isinstance(turn.get("tool_settings"), dict)
                           and turn["tool_settings"].get("tool") == tool), None)
+        owner = (chat or {}).get("id")
+        load = getattr(getattr(self, "chat_store", None), "load_latest_tool_settings", None)
+        if owner and getattr(self, "_chat_store_enabled", False) and callable(load):
+            return load(owner, tool)
+        return None
+
+    def _chat_tool_settings_selection(self, chat, tool, turns=None):
+        pending = self._saved_chat_tool_settings(chat, tool)
+        last_turn = None if pending else self._last_chat_tool_settings(chat, tool, turns)
         selected = pending or last_turn
         if selected is not None:
             return dict(selected), pending is not None
@@ -265,7 +287,7 @@ class ChatToolSettingsMixin:
             settings["permission"] = self._kimi_permission
         return settings
 
-    def _refresh_tool_setting_choices(self, selected=None):
+    def _refresh_tool_setting_choices(self, selected=None, *, notify_fallback=False):
         selected = selected or {}
         tool = self._current_tool()
         options = self._tool_settings_options(tool)
@@ -285,6 +307,8 @@ class ChatToolSettingsMixin:
         if tool == "kimi":
             self._kimi_permission = effective["permission"]
         self._refresh_tool_mode_menu()
+        if notify_fallback and (notice := tool_settings_fallback_notice(tool, selected, effective)):
+            self.SetStatusText(notice)
 
     def _desktop_tool_settings_error(self, settings):
         tool = settings.get("tool")
@@ -356,7 +380,7 @@ class ChatToolSettingsMixin:
         if ((tool == "codex" and self._codex_settings_catalog)
                 or (tool == "kimi" and self._kimi_settings_catalog)):
             if allow_fallback:
-                self._refresh_tool_setting_choices(selected)
+                self._refresh_tool_setting_choices(selected, notify_fallback=True)
             else:
                 self._restore_tool_setting_choices(selected)
         else:
@@ -486,7 +510,7 @@ class ChatToolSettingsMixin:
             restored = self._restored_tool_settings
             self._restored_tool_settings = {}
             if self._restored_tool_settings_fallback:
-                self._refresh_tool_setting_choices(dict(selection, **restored))
+                self._refresh_tool_setting_choices(dict(selection, **restored), notify_fallback=True)
             else:
                 self._restore_tool_setting_choices(dict(selection, **restored))
             if not default:
@@ -557,7 +581,7 @@ class ChatToolSettingsMixin:
             self._restored_tool_settings = {}
             current = {key: value for key, value in self._pending_tool_settings().items() if value}
             if self._restored_tool_settings_fallback:
-                self._refresh_tool_setting_choices(dict(current, **restored))
+                self._refresh_tool_setting_choices(dict(current, **restored), notify_fallback=True)
             else:
                 self._restore_tool_setting_choices(dict(current, **restored))
 

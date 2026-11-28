@@ -1595,14 +1595,35 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
         return self._restore_answer_times(chat_id, turns)
 
     def load_first_question(self, chat_id: str) -> str:
+        first = self.load_first_question_identity(chat_id)
+        return str(first.get("question") or "").strip()
+
+    def load_first_question_identity(self, chat_id: str) -> dict:
         with self._connect() as conn:
             row = conn.execute(
-                """SELECT json_extract(payload_json, '$.question') AS question FROM turns
+                """SELECT json_extract(payload_json, '$.question') AS question,
+                          json_extract(payload_json, '$._provider_request_id') AS _provider_request_id,
+                          json_extract(payload_json, '$.canonical_turn_id') AS canonical_turn_id,
+                          json_extract(payload_json, '$.question_order') AS question_order,
+                          json_extract(payload_json, '$.created_at') AS created_at
+                   FROM turns
                 WHERE chat_id=? AND trim(json_extract(payload_json, '$.question'), char(9,10,13,32)) <> ''
                 ORDER BY turn_index LIMIT 1""",
                 (self.normalize_chat_id(chat_id),),
             ).fetchone()
-        return str(row["question"]).strip() if row else ""
+        return dict(row) if row else {}
+
+    def load_latest_tool_settings(self, chat_id: str, tool: str) -> dict:
+        with self._connect() as conn:
+            row = conn.execute(
+                """SELECT json_extract(payload_json, '$.tool_settings') FROM turns
+                WHERE chat_id=? AND CASE WHEN json_valid(payload_json)
+                      THEN json_extract(payload_json, '$.tool_settings.tool') IS NOT NULL END
+                  AND json_extract(payload_json, '$.tool_settings.tool')=?
+                ORDER BY turn_index DESC LIMIT 1""",
+                (self.normalize_chat_id(chat_id), tool),
+            ).fetchone()
+        return self._json_dict(row[0]) if row else {}
 
     def _restore_answer_times(self, chat_id: str, turns: list[dict], start: int = 0) -> list[dict]:
         missing = [start + index for index, turn in enumerate(turns)

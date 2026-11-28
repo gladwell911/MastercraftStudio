@@ -92,6 +92,104 @@ def test_remote_clear_empty_agy_chat_lazily_binds_new_session_on_first_send(
     assert resumed["turns"][0]["answer_md"] == f"reply from {resumed['agy_session_id']}"
 
 
+def test_clear_replaying_same_agy_question_uses_only_the_new_title_job(
+    frame, agy_project, wait_for_wx, monkeypatch,
+):
+    import main
+
+    old_started = threading.Event()
+    old_delivered = threading.Event()
+    new_started = threading.Event()
+    release_old = threading.Event()
+    release_new = threading.Event()
+    calls = []
+
+    class TitleProvider:
+        def __init__(self, **_):
+            pass
+
+        def generate_chat_title(self, question):
+            calls.append(question)
+            if len(calls) == 1:
+                old_started.set()
+                release_old.wait(8)
+                return "旧会话标题"
+            new_started.set()
+            release_new.wait(8)
+            return "新会话标题"
+
+    monkeypatch.setattr("main.ChatClient", TitleProvider)
+    post = main.wx_call_after_if_alive
+
+    def post_with_delivery(callback, *args):
+        if args != ("旧会话标题",):
+            return post(callback, *args)
+
+        def deliver():
+            callback(*args)
+            old_delivered.set()
+
+        return post(deliver)
+
+    monkeypatch.setattr(main, "wx_call_after_if_alive", post_with_delivery)
+    owner = {"chat_id": "clear-title-job"}
+    assert frame._remote_api_new_chat({**owner, "model": AGY_MODEL_ID, "agy_workspace": str(agy_project)})[0] == 200
+    try:
+        assert frame._remote_api_message_ui({**owner, "text": "等待中的首问"})[0] == 200
+        wait_for_wx(lambda: old_started.is_set() and (agy_project / "held-prompt").exists(), "original title and prompt")
+        frame._on_char_hook(_AltAEvent(frame.input_edit))
+        wait_for_wx(new_started.is_set, "replacement title request after clear")
+        release_old.set()
+        wait_for_wx(old_delivered.is_set, "stale generator callback")
+        assert frame.chat_store.load_chat_summary(owner["chat_id"])["title"] != "旧会话标题"
+        release_new.set()
+        wait_for_wx(lambda: frame.chat_store.load_chat_summary(owner["chat_id"])["title"] == "新会话标题", "replacement title")
+        assert calls == ["等待中的首问", "等待中的首问"]
+    finally:
+        release_old.set()
+        release_new.set()
+
+
+def test_clear_during_lazy_agy_open_closes_late_client_on_worker(
+    frame, agy_project, wait_for_wx, monkeypatch,
+):
+    owner = {"chat_id": "clear-lazy-opening"}
+    assert frame._remote_api_new_chat({**owner, "model": AGY_MODEL_ID, "agy_workspace": str(agy_project),
+                                       "title": "项目标题"})[0] == 200
+    assert frame._remote_api_clear_context_ui(owner)[0] == 200
+    original_open = frame._open_agy_client
+    original_close = AgyAcpClient.close
+    opened = threading.Event()
+    release = threading.Event()
+    delayed = []
+    closed_by = []
+
+    def open_with_delay(*args, **kwargs):
+        client = original_open(*args, **kwargs)
+        if not delayed:
+            delayed.append(client)
+            opened.set()
+            release.wait(8)
+        return client
+
+    def track_close(client):
+        if delayed and client is delayed[0]:
+            closed_by.append(threading.current_thread())
+        original_close(client)
+
+    monkeypatch.setattr(frame, "_open_agy_client", open_with_delay)
+    monkeypatch.setattr(AgyAcpClient, "close", track_close)
+    try:
+        assert frame._remote_api_message_ui({**owner, "text": "迟到客户端的首问"})[0] == 200
+        wait_for_wx(opened.is_set, "lazy ACP client before returning to the worker")
+        assert frame._remote_api_clear_context_ui(owner)[0] == 200
+        release.set()
+        wait_for_wx(lambda: bool(closed_by), "closing the retired client")
+        assert all(thread is not threading.main_thread() for thread in closed_by)
+    finally:
+        release.set()
+
+
 def test_alt_a_retires_running_agy_and_replays_first_question_with_pending_settings(
     frame, agy_project, wait_for_wx, wait_for_wx_main_loop, monkeypatch,
 ):

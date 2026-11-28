@@ -1074,9 +1074,7 @@ class ChatHistoryMixin:
                     re.fullmatch(rf"{re.escape(command_title)}\d*", title))
 
     def _backfill_agy_display_title(self, chat, turns=None) -> None:
-        if (not chat or chat.get("model") != AGY_MODEL_ID
-                or chat["id"] in self._first_question_title_jobs
-                or not self._needs_first_question_title(chat)):
+        if not chat or chat.get("model") != AGY_MODEL_ID or not self._needs_first_question_title(chat):
             return
         question = self._title_source_question(turns if turns is not None else chat.get("turns"))
         if not question and chat.get("turn_count"):
@@ -1086,6 +1084,28 @@ class ChatHistoryMixin:
                 return
         if question:
             self._schedule_first_question_auto_title(chat["id"], question)
+
+    def _agy_first_question_title_scope(self, chat):
+        owner = chat["id"]
+        if self._clear_pending_for(owner):
+            return None
+        turns = self.active_session_turns if chat is self._current_chat_state else chat.get("turns")
+        try:
+            if isinstance(turns, list):
+                first = next((turn for turn in turns if isinstance(turn, dict)
+                              and str(turn.get("question") or "").strip()), {})
+            else:
+                first = self.chat_store.load_first_question_identity(owner)
+            operation = self.chat_store.get_clear_reconciliation_authority(owner).get("clear_operation") or {}
+        except (OSError, sqlite3.Error):
+            return None
+        question = str(first.get("question") or "").strip()
+        if not question:
+            return None
+        identity = first.get("_provider_request_id") or first.get("canonical_turn_id") or (
+            first.get("question_order"), first.get("created_at"),
+        )
+        return operation.get("revision", 0), identity, question
 
     def _generate_first_question_title(self, question: str, *, require_chinese: bool = False) -> str:
         prompt = str(question or "").strip()
@@ -1111,7 +1131,7 @@ class ChatHistoryMixin:
         return ""
 
     def _apply_generated_first_question_title(
-        self, chat_id: str, question: str, title: str, expected_title_revision: int
+        self, chat_id: str, question: str, title: str, expected_title_revision: int, *, agy_scope=None
     ) -> None:
         resolved_chat_id = str(chat_id or "").strip()
         if not resolved_chat_id or not title:
@@ -1132,12 +1152,7 @@ class ChatHistoryMixin:
         if not self._needs_first_question_title(chat, question):
             return
         if chat.get("model") == AGY_MODEL_ID:
-            try:
-                first_question = (self._title_source_question(chat.get("turns"))
-                                  or self.chat_store.load_first_question(resolved_chat_id))
-            except (OSError, sqlite3.Error):
-                return
-            if question != first_question:
+            if agy_scope is None or self._agy_first_question_title_scope(chat) != agy_scope:
                 return
         if not self._compact_first_question_title(question, 120):
             return
@@ -1165,7 +1180,8 @@ class ChatHistoryMixin:
             ):
                 raise RuntimeError("Generated title cannot be durably committed")
             store.upsert_chat(persisted)
-            committed = store.load_chat(resolved_chat_id, include_execution_steps=False)
+            committed = (store.load_chat_summary(resolved_chat_id) if agy_scope is not None
+                         else store.load_chat(resolved_chat_id, include_execution_steps=False))
             if (
                 not isinstance(committed, dict)
                 or str(committed.get("id") or "").strip() != resolved_chat_id
@@ -1201,6 +1217,12 @@ class ChatHistoryMixin:
             return
         if not self._needs_first_question_title(chat, normalized_question):
             return
+        is_agy = chat.get("model") == AGY_MODEL_ID
+        scope = self._agy_first_question_title_scope(chat) if is_agy else None
+        if is_agy and (scope is None or scope[2] != normalized_question):
+            return
+        job = (resolved_chat_id, scope) if is_agy else resolved_chat_id
+        title_scope = {"agy_scope": scope} if is_agy else {}
         expected_title_revision = int(chat.get("title_revision") or 0)
         command_title = self._cd_command_title(normalized_question)
         if command_title:
@@ -1208,20 +1230,18 @@ class ChatHistoryMixin:
                 resolved_chat_id,
                 normalized_question,
                 command_title,
-                expected_title_revision,
+                expected_title_revision, **title_scope,
             )
             return
-        if resolved_chat_id in self._first_question_title_jobs:
+        if job in self._first_question_title_jobs:
             return
-        self._first_question_title_jobs.add(resolved_chat_id)
+        self._first_question_title_jobs.add(job)
 
         def _finish(title: str) -> None:
-            self._first_question_title_jobs.discard(resolved_chat_id)
+            self._first_question_title_jobs.discard(job)
             self._apply_generated_first_question_title(
-                resolved_chat_id, normalized_question, title, expected_title_revision,
+                resolved_chat_id, normalized_question, title, expected_title_revision, **title_scope,
             )
-
-        is_agy = chat.get("model") == AGY_MODEL_ID
 
         def _worker() -> None:
             if is_agy:

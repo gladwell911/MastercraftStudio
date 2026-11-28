@@ -12,12 +12,14 @@ from codex_client import is_codex_model, normalize_codex_service_tier
 from kimi_server_client import is_kimi_model
 from mc_frame_presentation import _finite_timestamp
 from mc_frame_settings import DEFAULT_MODEL_ID, MODEL_IDS, REQUESTING_TEXT, STARTUP_DEFAULT_MODEL_ID
-from mc_frame_tool_settings import TOOL_SETTING_FIELDS, effective_tool_settings, tool_for_route
+from mc_frame_tool_settings import (
+    TOOL_SETTING_FIELDS, ToolSettingsUnavailable, effective_tool_settings, tool_for_route,
+    tool_settings_fallback_notice,
+)
 from openclaw_client import DEFAULT_OPENCLAW_SESSION_KEY, is_openclaw_model
 from pathlib import Path
 
 from native_history import CODEX_STORAGE_FIELDS, NATIVE_CHAT_FIELDS
-from mc_frame_tool_settings import effective_tool_settings
 
 import mc_frame_bindings as bindings
 
@@ -805,6 +807,8 @@ class ChatRequestsMixin:
                 self._start_kimi_worker_for_turn(owner, turn_idx, question, model)
             elif model == AGY_MODEL_ID:
                 self._start_agy_worker_for_turn(owner, turn_idx, question, model)
+                if turn_idx == 0:
+                    self._schedule_first_question_auto_title(owner, question)
             elif is_claudecode_model(model):
                 self._start_claudecode_worker_for_turn(
                     owner, turn_idx, worker_question,
@@ -1063,19 +1067,22 @@ class ChatRequestsMixin:
     def _on_send_clicked(self, _):
         return self._request_question_submit(require_focus=False, show_empty_warning=True)
 
-    def _remote_submission_tool_settings(self, chat, route):
+    def _remote_submission_tool_settings(self, chat, route, turns=None):
         tool = tool_for_route(route)
         if tool not in TOOL_SETTING_FIELDS or tool_for_route((chat or {}).get("model")) != tool:
-            return None
-        pending = self._saved_chat_tool_settings(chat, tool)
+            return None, ""
+        pending = self._saved_chat_tool_settings(chat, tool) or self._last_chat_tool_settings(chat, tool, turns)
         if not pending or not any(pending.get(key) for key in TOOL_SETTING_FIELDS[tool]):
-            return None
-        options = self._tool_settings_options(tool, chat=chat)
-        if ((tool == "codex" and not self._codex_settings_catalog)
-                or (tool == "kimi" and not self._kimi_settings_catalog)
-                or not options.get("models")):
-            return dict(pending)
-        return effective_tool_settings(tool, options, pending)
+            return None, ""
+        options, error = self._remote_tool_settings_catalog(chat, tool)
+        if options is None:
+            raise ToolSettingsUnavailable(error or "正在读取工具目录，请稍后重试")
+        effective = effective_tool_settings(tool, options, pending)
+        return effective, tool_settings_fallback_notice(tool, pending, effective)
+
+    def _publish_tool_settings_fallback(self, chat_id, message):
+        if message:
+            self._broadcast_remote_event({"type": "status", "chat_id": chat_id, "text": message})
 
     def _submit_archived_remote_question(self, chat: dict, question: str, model: str, *,
                                          client_send_id: str = "", attachments=None,
@@ -1117,7 +1124,13 @@ class ChatRequestsMixin:
         turns = self.active_session_turns if active else chat.get("turns")
         if not isinstance(turns, list):
             turns = []
-        settings = self._remote_submission_tool_settings(chat, resolved_model) if source == "rc" else None
+        try:
+            settings, settings_notice = (self._remote_submission_tool_settings(chat, resolved_model, turns)
+                                         if source == "rc" else (None, ""))
+        except ToolSettingsUnavailable as exc:
+            if not expected_kimi_prompt_id:
+                return False, str(exc)
+            settings, settings_notice = None, ""
         agy_queued = False
         if resolved_model == AGY_MODEL_ID:
             try:
@@ -1201,6 +1214,7 @@ class ChatRequestsMixin:
         self._defer_chat_state_save()
         if turn_idx == 0:
             self._schedule_first_question_auto_title(owner_id, text)
+        self._publish_tool_settings_fallback(owner_id, settings_notice)
         return True, ""
 
     def _preflight_attachment_draft(self, raw_question, source, model, chat_id, client_send_id,
@@ -1269,6 +1283,7 @@ class ChatRequestsMixin:
             return False, "正在清空此聊天的上下文"
         automatic_clear_resend = bool(str(getattr(self, "_clear_resend_operation_id", "") or "").strip())
         tool_settings = _tool_settings
+        settings_notice = ""
         if tool_settings is None and source == "local" and model is None:
             tool_settings = self._pending_tool_settings()
         question_origin = "mc" if str(source or "").strip() == "local" else "rc"
@@ -1284,7 +1299,10 @@ class ChatRequestsMixin:
             model = AGY_MODEL_ID
         resolved_model = bindings.app.normalize_model_id(model or self._resolve_current_model() or "")
         if tool_settings is None and source == "remote-ws":
-            tool_settings = self._remote_submission_tool_settings(candidate, resolved_model)
+            try:
+                tool_settings, settings_notice = self._remote_submission_tool_settings(candidate, resolved_model, candidate_turns)
+            except ToolSettingsUnavailable as exc:
+                return False, str(exc)
         if (tool_settings and tool_settings.get("tool") == "agy"
                 and is_codex_model((candidate or {}).get("model"))):
             result = self._start_agy_handoff(candidate, candidate_turns, q, tool_settings, requested_attachments)
@@ -1733,6 +1751,7 @@ class ChatRequestsMixin:
                 getattr(self, "_clear_resend_revision", None),
             )
         self._record_chat_activity(self._current_chat_state, turn["created_at"])
+        self._publish_tool_settings_fallback(chat_id or self.active_chat_id, settings_notice)
         return True, ""
 
     def _is_model_endpoint_unavailable_error(self, model: str, error_text: str) -> bool:

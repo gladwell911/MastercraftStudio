@@ -80,6 +80,7 @@ def test_mobile_agy_information_refreshes_quota_without_desktop_dialog(frame, mo
         return "", {"Gemini 周限额": ("93%" if clock.now == 100 else "94%", None)}, clock.now
 
     monkeypatch.setattr(mc_frame_chat_information, "read_agy_quota", read_quota)
+    monkeypatch.setattr(mc_frame_chat_information, "read_agy_quota_account", lambda: "same-login")
 
     def information_events():
         return [event for event in published if event["type"] == "chat_information_changed"]
@@ -109,6 +110,51 @@ def test_mobile_agy_information_refreshes_quota_without_desktop_dialog(frame, mo
     wait_for_wx(lambda: "剩余 94%" in information_events()[-1]["detail_rows"][4], "refreshed mobile AGY quota")
     assert reads == [100, 160]
     assert frame._current_chat_state is desktop and frame._chat_information_dialog is None
+
+
+def test_same_pair_agy_login_change_replaces_pending_and_cached_quota(frame, monkeypatch, wait_for_wx):
+    import mc_frame_chat_information
+
+    _, target, published, _, _ = _scoped_information_fixture(frame, monkeypatch, "agy/main")
+    target.update(agy_session_id="historical-session", agy_native_owner="historical-owner",
+                  native_account="historical-account")
+    local = SimpleNamespace(account="first-account")
+    monkeypatch.setattr(mc_frame_chat_information, "read_agy_quota_account", lambda: local.account, raising=False)
+    first_started = threading.Event()
+    release_first = threading.Event()
+    first_finished = threading.Event()
+    reads = []
+
+    def read_quota():
+        account = local.account
+        reads.append(account)
+        remaining = {"first-account": "91%", "second-account": "92%", "third-account": "93%"}[account]
+        if account == "first-account":
+            first_started.set()
+            release_first.wait(6)
+            first_finished.set()
+        return "", {"Gemini 周限额": (remaining, None)}, time.monotonic()
+
+    monkeypatch.setattr(mc_frame_chat_information, "read_agy_quota", read_quota)
+    def observed(remaining):
+        return any(event.get("type") == "chat_information_changed"
+                   and remaining in event["detail_rows"][4] for event in published)
+    try:
+        assert _information_command(frame)[0] == 200
+        wait_for_wx(first_started.is_set, "first login quota request")
+        local.account = "second-account"
+        assert _information_command(frame)[0] == 200
+        wait_for_wx(lambda: observed("92%"), "new login quota alongside older request")
+        release_first.set()
+        wait_for_wx(first_finished.is_set, "older login quota returned")
+        local.account = "third-account"
+        fresh = _information_command(frame)[1]
+        assert "92%" not in fresh["detail_rows"][4]
+        wait_for_wx(lambda: observed("93%"), "new login quota despite fresh older cache")
+        assert not observed("91%")
+        assert reads == ["first-account", "second-account", "third-account"]
+    finally:
+        release_first.set()
 
 
 def test_mobile_information_reads_archived_owner_without_switching_desktop(frame, monkeypatch):

@@ -457,17 +457,16 @@ class CodexSessionsMixin:
             return
         self._unavailable_tool_settings.discard("speed")
         chat = self._visible_codex_speed_chat()
-        previous_tier = self._codex_service_tier_for_chat(chat)
-        requested_tier = normalize_codex_service_tier(self.codex_speed_combo.GetValue())
-        if requested_tier == previous_tier:
+        pending = self._saved_chat_tool_settings(chat, "codex")
+        previous_speed = (pending or {}).get("speed") or self._codex_service_tier_for_chat(chat)
+        speed = self._selected_tool_value(self.codex_speed_combo)
+        if speed == previous_speed:
             return
         self._record_desktop_tool_preferences(self._pending_tool_settings(), chat, changed=("speed",))
-        tier = self._set_codex_service_tier_for_chat(chat, requested_tier)
-        label = codex_service_tier_label(tier)
-        if self.codex_speed_combo.GetValue() != label:
-            self.codex_speed_combo.SetValue(label)
+        chat["codex_service_tier"] = normalize_codex_service_tier(speed)
+        self._invalidate_remote_state_cache()
         suffix = "，将在下一条 Codex 请求生效" if bool(getattr(self, "is_running", False)) else ""
-        self.SetStatusText(f"Codex 速度已切换为{codex_service_tier_label(tier)}{suffix}")
+        self.SetStatusText(f"Codex 速度已切换为{self.codex_speed_combo.GetValue()}{suffix}")
         return
 
     @staticmethod

@@ -7,7 +7,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 import time
 
-from agy_acp import AGY_MODEL_ID, find_agy_executable
+from agy_acp import AGY_MODEL_ID, AgyAcpClient, AgyError, find_agy_executable
 from chat_information import format_quota_reset_time
 from context_usage import cache_token_counts, format_cache_hit
 
@@ -102,6 +102,10 @@ def _agy_total_cache_hit(settled):
 
 
 def agy_session_rows(chat: dict, turns: list[dict]) -> list[str]:
+    return agy_session_usage_summary(chat, turns)[0]
+
+
+def agy_session_usage_summary(chat: dict, turns: list[dict]) -> tuple[list[str], int | None]:
     context, settled = _agy_session_measurements(chat, turns)
     current = next(reversed(settled))[0] if settled else None
     total, complete = _session_total(settled)
@@ -112,7 +116,7 @@ def agy_session_rows(chat: dict, turns: list[dict]) -> list[str]:
         f"会话累计 token：{_total_text(total, complete)}",
         f"当前缓存命中：{current_hit}",
         f"累计缓存命中：{_agy_total_cache_hit(settled)}",
-    ]
+    ], total if complete else None
 
 
 def read_agy_quota() -> tuple[str, dict, float]:
@@ -155,6 +159,26 @@ def read_agy_quota() -> tuple[str, dict, float]:
     return ("查询失败" if result.returncode else "暂不可用"), {}, observed_at
 
 
+def read_agy_quota_account() -> tuple[str, str] | None:
+    """Identify the current local ACP login without opening a session."""
+    executable = find_agy_executable()
+    if not executable:
+        return None
+    try:
+        with TemporaryDirectory(prefix="mc-agy-quota-account-") as cwd:
+            client = AgyAcpClient(executable, cwd)
+            try:
+                client.initialize()
+                metadata = client.initialization.get("_meta") or {}
+                if isinstance(metadata.get("accountId"), str) and metadata["accountId"].strip():
+                    return client.native_account(), client.native_storage()
+            finally:
+                client.close()
+    except (AgyError, OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def agy_quota_expired(result: tuple[str, dict, float]) -> bool:
     return time.monotonic() - result[2] >= AGY_QUOTA_MAX_AGE_SECONDS
 
@@ -174,7 +198,7 @@ def agy_quota_rows(result: tuple[str, dict, float] | None) -> list[str]:
             value = datetime.fromisoformat(raw_reset.replace("Z", "+00:00")) if isinstance(raw_reset, str) else None
             if value is not None and value.tzinfo is not None:
                 epoch = datetime.fromtimestamp(0, timezone.utc)
-                if value == epoch and remaining is not None and float(remaining[:-1]) == 100:
+                if value <= epoch and remaining is not None and float(remaining[:-1]) == 100:
                     rows.append(f"{label}：剩余 100%，尚未使用（未开始计时）")
                     continue
                 if value > epoch:

@@ -651,8 +651,6 @@ class ChatInformationDialog(wx.Dialog):
             self.owner._request_codex_chat_information(chat, model, context_only=True)
         elif is_kimi_model(model):
             self.owner._request_kimi_chat_information(chat, model, visible_only=True, context_only=True)
-        elif model == AGY_MODEL_ID:
-            self.owner._request_agy_quota(chat)
 
     def _on_refresh_timer(self, _event) -> None:
         current = self.owner._visible_chat_information_owner()

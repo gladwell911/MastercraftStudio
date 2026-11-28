@@ -169,10 +169,31 @@ def test_agy_chat_information_reads_and_reopens_provider_usage(
     frame._flush_chat_state_save()
     archived = frame._find_archived_chat(first["chat_id"])
     archived.pop("turns", None)
-    status, response = frame._remote_api_history_read_ui({"chat_id": first["chat_id"], "limit": 1})
-    assert status == 200
-    assert len(response["chat"]["turns"]) == 1
-    assert response["chat"]["session_usage"]["tokens"] == 137
+    started = threading.Event()
+    release = threading.Event()
+    read_usage = frame.chat_store.load_agy_usage_turns
+
+    def slow_usage_read(chat_id):
+        assert threading.current_thread() is not threading.main_thread()
+        started.set()
+        release.wait(5)
+        return read_usage(chat_id)
+
+    monkeypatch.setattr(frame.chat_store, "load_agy_usage_turns", slow_usage_read)
+    try:
+        publications.clear()
+        status, response = frame._remote_api_history_read_ui({"chat_id": first["chat_id"], "limit": 1})
+        assert status == 200
+        assert len(response["chat"]["turns"]) == 1
+        assert started.wait(2)
+        assert response["chat"]["session_usage"]["tokens"] is None
+        release.set()
+        wait_for_wx(lambda: any(event.get("type") == "chat_session_usage"
+                               and event["chat_id"] == first["chat_id"]
+                               and event["session_usage"]["tokens"] == 137 for event in publications),
+                    "exact cumulative total asynchronously from the cold archive")
+    finally:
+        release.set()
     assert frame._show_history_chat(first["chat_id"])
     dialog = open_information()
     assert list(dialog.information_list.GetStrings())[:4] == expected
@@ -200,12 +221,13 @@ def test_agy_quota_late_result_cannot_replace_another_source_or_steal_focus(
         return "未登录", {}, time.monotonic()
 
     monkeypatch.setattr(mc_frame_chat_information, "read_agy_quota", read_quota)
+    monkeypatch.setattr(mc_frame_chat_information, "read_agy_quota_account", lambda: "same-login")
     frame.Show()
     status, first = frame._remote_api_new_chat({"model": "agy/main", "agy_workspace": str(tmp_path)})
     assert status == 200, first
     assert frame._show_chat_information()
     first_dialog = frame._chat_information_dialog
-    assert first_started.wait(2)
+    wait_for_wx(first_started.is_set, "starting first account quota")
     first_dialog.Close()
     wx_app.Yield()
     source.pair = "laptop"
@@ -246,11 +268,12 @@ def test_agy_quota_timer_keeps_recent_observation_then_shows_expiry_and_refreshe
         return "", {"Gemini 周限额": ("94%", None)}, clock.now
 
     monkeypatch.setattr(mc_frame_chat_information, "read_agy_quota", read_quota)
+    monkeypatch.setattr(mc_frame_chat_information, "read_agy_quota_account", lambda: "same-login")
     frame.Show()
     status, created = frame._remote_api_new_chat({"model": "agy/main", "agy_workspace": str(tmp_path)})
     assert status == 200, created
     frame._request_agy_quota(frame._current_chat_state)
-    assert first_read.wait(2)
+    wait_for_wx_main_loop(first_read.is_set, "starting first account quota")
     assert frame._show_chat_information()
     dialog = frame._chat_information_dialog
     rows = dialog.information_list.GetStrings
