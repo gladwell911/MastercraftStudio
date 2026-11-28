@@ -1140,7 +1140,7 @@ def test_codex_chat_information_list_arrows_and_escape_restore_focus(frame, wx_a
     dialog = frame._chat_information_dialog
     wx_app.Yield()
     assert main.wx.Window.FindFocus() is dialog.information_list
-    assert dialog.information_list.GetStrings()[0] == "当前上下文：已用 4.6%（11,891 / 258,400 token）"
+    assert dialog.information_list.GetStrings()[0] == "当前上下文：已用 4.6%（11891 / 258400 token）"
     assert dialog.information_list.GetCount() == 6
 
     _send_key(dialog.information_list, 0x28)
@@ -1233,7 +1233,7 @@ def test_stale_chat_information_refresh_cannot_cross_identity(frame, wx_app, ide
     assert list(dialog.information_list.GetStrings()) == old_rows
     assert frame._show_chat_information()
     assert frame._chat_information_dialog is not dialog
-    assert "9,000" in frame._chat_information_dialog.information_list.GetString(0)
+    assert "9000" in frame._chat_information_dialog.information_list.GetString(0)
     frame._chat_information_dialog.Close()
     wx_app.Yield()
 
@@ -1277,7 +1277,7 @@ def test_codex_thread_reset_discards_old_usage_until_new_thread_reports(frame, w
     wx_app.Yield()
     assert frame._show_chat_information()
     dialog = frame._chat_information_dialog
-    assert "5,000" in dialog.information_list.GetString(0)
+    assert "5000" in dialog.information_list.GetString(0)
 
     if reset_via_clear:
         frame._handle_codex_clear_command(chat)
@@ -1318,7 +1318,7 @@ def test_codex_thread_reset_discards_old_usage_until_new_thread_reports(frame, w
                                    usage={"used_tokens": 1000, "context_window": 10000,
                                           "source": "codex", "exact": True, "fresh": True}),
     )
-    assert "1,000" in dialog.information_list.GetString(0)
+    assert "1000" in dialog.information_list.GetString(0)
     dialog.Close()
     wx_app.Yield()
 
@@ -1723,12 +1723,12 @@ def test_early_codex_usage_survives_ack_but_not_clear_generation(frame, wx_app, 
                                    data={"turn_idx": 0, "context_generation": 0}, usage=first_usage),
     )
     assert ("chat-1", 0) in frame._pending_context_usage_by_turn
-    assert "1,000" in dialog.information_list.GetString(0)
+    assert "1000" in dialog.information_list.GetString(0)
 
     frame._apply_codex_worker_thread_state("chat-1", {"thread_id": "thread-1", "turn_id": "turn-1", "turn_idx": 0,
                                                        "context_generation": 0})
     assert ("chat-1", 0) in frame._pending_context_usage_by_turn
-    assert "1,000" in dialog.information_list.GetString(0)
+    assert "1000" in dialog.information_list.GetString(0)
 
     frame._handle_codex_clear_command(chat)
     wx_app.Yield()
@@ -1760,7 +1760,7 @@ def test_early_codex_usage_survives_ack_but_not_clear_generation(frame, wx_app, 
     frame._apply_codex_worker_thread_state("chat-1", {"thread_id": "thread-2", "turn_id": "turn-2", "turn_idx": 1,
                                                        "context_generation": chat["codex_context_generation"]})
     assert ("chat-1", 1) in frame._pending_context_usage_by_turn
-    assert "1,000" in dialog.information_list.GetString(0)
+    assert "1000" in dialog.information_list.GetString(0)
     dialog.Close()
     wx_app.Yield()
 

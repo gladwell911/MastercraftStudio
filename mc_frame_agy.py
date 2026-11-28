@@ -375,6 +375,7 @@ class AgySessionsMixin:
                     self._pending_input_attachments = []
             self._upsert_history_row(chat_id)
             self._invalidate_remote_state_cache()
+            self._refresh_chat_information(self._find_archived_chat(chat_id))
             self._push_remote_history_changed(chat_id)
             self._play_send_sound()
         self.SetStatusText(error or "已完成 AGY 接续")
@@ -801,7 +802,7 @@ class AgySessionsMixin:
                     current_chat["native_unresolved_turn"] = {"index": turn_idx, "message": error}
                 self._invalidate_remote_state_cache()
                 self._on_done(turn_idx, answer, error, model, "", chat_id, result_unknown=result_unknown)
-                self._refresh_agy_chat_information(current_chat)
+                self._refresh_chat_information(current_chat)
                 if error and self._visible_clear_owner() == chat_id:
                     self.SetStatusText(error)
         def work():
@@ -972,7 +973,7 @@ class AgySessionsMixin:
             self._mark_chat_turns_dirty(chat_id, run.turn_idx)
             self._defer_chat_state_save()
             if context is not None:
-                self._refresh_agy_chat_information(chat)
+                self._refresh_chat_information(chat)
         for step in steps.values():
             self._append_agy_step(chat_id, run, *step)
         if delta:

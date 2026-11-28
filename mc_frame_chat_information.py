@@ -4,7 +4,10 @@ import logging
 import math
 import wx
 from agy_acp import AGY_MODEL_ID
-from agy_information import agy_quota_rows, agy_session_rows, agy_usage_owner, read_agy_quota
+from agy_information import (
+    agy_quota_expired, agy_quota_rows, agy_session_rows, agy_session_total_tokens,
+    agy_usage_owner, read_agy_quota,
+)
 from chat_information import ChatInformationSubscriptions, format_quota_reset_time, quota_reset_passed
 from claudecode_client import is_claudecode_model
 from codex_client import codex_model_label_for_model, is_codex_model
@@ -74,14 +77,21 @@ class ChatInformationMixin:
             )
         event.Skip()
 
+    def _agy_information_turns(self, chat: dict) -> list[dict]:
+        if chat is self._current_chat_state:
+            return self.active_session_turns
+        turns = chat.get("turns")
+        if isinstance(turns, list):
+            return turns
+        store = getattr(self, "chat_store", None)
+        if getattr(self, "_chat_store_enabled", False) and store is not None and chat.get("id") and chat.get("agy_session_id"):
+            return store.load_agy_usage_turns(chat["id"])
+        return []
+
     def _chat_information_rows(self, chat: dict, model: str) -> list[str]:
         if model == AGY_MODEL_ID:
-            turns = self.active_session_turns if chat is self._current_chat_state else chat.get("turns") or []
-            dialog = self._chat_information_dialog
-            scope = (self._chat_information_identity(chat, model), self._read_pair_id())
-            result = (getattr(dialog, "agy_quota_result", None)
-                      if dialog is not None and getattr(dialog, "agy_quota_scope", None) == scope else None)
-            return agy_session_rows(chat, turns) + agy_quota_rows(result)
+            result = getattr(self, "_agy_quota_cache", {}).get(self._read_pair_id())
+            return agy_session_rows(chat, self._agy_information_turns(chat)) + agy_quota_rows(result)
         self._validate_information_cache_owner(chat, "codex" if is_codex_model(model) else "kimi")
         usage = context_usage_from_dict(chat.get("context_usage"))
         turns = chat.get("turns") if isinstance(chat.get("turns"), list) else []
@@ -90,14 +100,14 @@ class ChatInformationMixin:
         if (is_codex_model(model) and usage is not None and usage.source == "codex") or (is_kimi_model(model) and usage is not None and usage.source == "kimi"):
             if usage.context_window > 0:
                 percent = usage.used_tokens / usage.context_window * 100
-                context_row = f"当前上下文：已用 {percent:.1f}%（{usage.used_tokens:,} / {usage.context_window:,} token）"
+                context_row = f"当前上下文：已用 {percent:.1f}%（{usage.used_tokens} / {usage.context_window} token）"
             else:
-                context_row = f"当前上下文：{usage.used_tokens:,} token，窗口未知"
+                context_row = f"当前上下文：{usage.used_tokens} token，窗口未知"
         else:
             context_row = "当前上下文：查询失败" if is_kimi_model(model) and chat.get("kimi_context_error") else "当前上下文：暂不可用"
         provider = "codex" if is_codex_model(model) else "kimi"
         total = native_token_count(chat.get(f"{provider}_session_total_tokens"))
-        total_row = f"会话累计 token：{total:,}" if isinstance(total, int) and total >= 0 else (
+        total_row = f"会话累计 token：{total}" if isinstance(total, int) and total >= 0 else (
             "会话累计 token：查询失败" if is_kimi_model(model) and chat.get("kimi_snapshot_error") else "会话累计 token：暂不可用")
         rows = [context_row, total_row]
         for index, stamp in ((0, usage.updated_at if usage else None),
@@ -214,8 +224,11 @@ class ChatInformationMixin:
         dialog = getattr(self, "_chat_information_dialog", None)
         if dialog is None or dialog.IsBeingDeleted():
             return
-        if self._chat_information_identity(visible_chat, model) != dialog.identity:
-            return
+        identity = self._chat_information_identity(visible_chat, model)
+        if identity != dialog.identity:
+            if model != AGY_MODEL_ID or identity[:2] != dialog.identity[:2]:
+                return
+            dialog.identity = identity
         dialog.set_rows(self._chat_information_rows(visible_chat, model))
 
     def _show_chat_information(self) -> bool:
@@ -251,42 +264,40 @@ class ChatInformationMixin:
             self._request_agy_quota(chat)
         return True
 
-    def _refresh_agy_chat_information(self, chat: dict) -> None:
-        dialog = self._chat_information_dialog
-        if dialog is None or dialog.IsBeingDeleted():
-            return
-        owner = self._visible_chat_information_owner()
-        if (owner is not None and owner[0] is chat
-                and dialog.identity == self._chat_information_identity(*owner)):
-            dialog.set_rows(self._chat_information_rows(chat, AGY_MODEL_ID))
-
     def _request_agy_quota(self, chat: dict) -> None:
-        dialog = self._chat_information_dialog
-        identity = self._chat_information_identity(chat, AGY_MODEL_ID)
+        # /usage queries the current local login, independently of the ACP session.
         pair_id = self._read_pair_id()
-        scope = (identity, pair_id)
-        if dialog is None or dialog.IsBeingDeleted() or dialog.identity != identity:
+        cache = getattr(self, "_agy_quota_cache", None)
+        if cache is None:
+            cache = self._agy_quota_cache = {}
+        result = cache.get(pair_id)
+        if result is not None and not agy_quota_expired(result):
             return
-        same_scope = getattr(dialog, "agy_quota_scope", None) == scope
-        if same_scope and getattr(dialog, "agy_quota_request", None) is not None:
+        requests = getattr(self, "_agy_quota_requests", None)
+        if requests is None:
+            requests = self._agy_quota_requests = {}
+        chat_id = str(chat.get("id") or "")
+        if pair_id in requests:
+            requests[pair_id].add(chat_id)
             return
-        request = dialog.agy_quota_request = object()
-        dialog.agy_quota_scope = scope
-        if not same_scope:
-            dialog.agy_quota_result = None
-        self._refresh_agy_chat_information(chat)
+        chat_ids = requests[pair_id] = {chat_id}
+        self._refresh_chat_information(chat)
 
         def apply(result):
-            if (self._chat_information_dialog is not dialog or dialog.IsBeingDeleted()
-                    or dialog.agy_quota_request is not request):
+            requests.pop(pair_id)
+            if self._read_pair_id() != pair_id:
                 return
-            dialog.agy_quota_request = None
-            owner = self._visible_chat_information_owner()
-            if (owner is None or self._chat_information_identity(*owner) != identity
-                    or dialog.identity != identity or self._read_pair_id() != pair_id):
-                return
-            dialog.agy_quota_result = result
-            self._refresh_agy_chat_information(owner[0])
+            cache[pair_id] = result
+            scoped = getattr(self, "_scoped_chat_information", None)
+            if scoped is not None:
+                chat_ids.update(scoped.observed_chat_ids())
+            visible = self._visible_chat_information_owner()
+            if visible is not None and visible[1] == AGY_MODEL_ID:
+                chat_ids.add(str(visible[0].get("id") or ""))
+            for owner_id in chat_ids:
+                owner_chat, _, _ = self._chat_target_for_request(owner_id)
+                if isinstance(owner_chat, dict) and self._model_for_chat_selection(owner_chat) == AGY_MODEL_ID:
+                    self._refresh_chat_information(owner_chat)
 
         def read():
             self._call_after_if_alive(apply, read_agy_quota())
@@ -1008,11 +1019,13 @@ class ChatInformationMixin:
 
     def _answer_usage_header_label(self) -> str:
         owner = self._visible_chat_information_owner()
-        if owner is None or owner[1] == AGY_MODEL_ID:
+        if owner is None:
             return format_context_usage_label(self._active_chat_context_usage())
         return format_session_total_tokens(self._session_total_tokens(*owner))
 
     def _session_total_tokens(self, chat: dict, model: str) -> int | None:
+        if model == AGY_MODEL_ID:
+            return agy_session_total_tokens(chat, self._agy_information_turns(chat))
         provider = "codex" if is_codex_model(model) else "kimi"
         cached_owner = chat.get(f"{provider}_usage_cache_owner")
         if cached_owner is not None and tuple(cached_owner) != self._information_cache_owner(chat, provider):
@@ -1021,7 +1034,7 @@ class ChatInformationMixin:
 
     def _should_show_context_usage_row(self, label: str | None = None, turns: list[dict] | None = None) -> bool:
         owner = self._visible_chat_information_owner()
-        if owner is not None and owner[1] != AGY_MODEL_ID:
+        if owner is not None:
             return True
         usage_label = str(label if label is not None else format_context_usage_label(self._active_chat_context_usage()) or "")
         if usage_label != "暂无":

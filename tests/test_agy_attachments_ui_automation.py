@@ -2,6 +2,7 @@ import asyncio
 import base64
 import json
 import sys
+import time
 import threading
 from types import SimpleNamespace
 from urllib.request import Request, urlopen
@@ -54,6 +55,7 @@ for line in sys.stdin:
             update("agent_thought_chunk", content={"type": "text", "text": "public reasoning fragment"})
             update("plan", entries=[{"content": "继续执行", "status": "in_progress"}])
             update("tool_call", toolCallId="run-a", title="Run command", status="in_progress")
+            update("usage_update", used=145, size=2048)
             while not Path("finish-execution").exists():
                 time.sleep(0.01)
             for _ in range(30):
@@ -94,15 +96,15 @@ def test_agy_chat_information_reads_and_reopens_provider_usage(
 ):
     import mc_frame_chat_information
 
-    monkeypatch.setattr(mc_frame_chat_information, "read_agy_quota", lambda: ("未登录", {}, 0))
-    (tmp_path / "finish-execution").touch()
+    monkeypatch.setattr(mc_frame_chat_information, "read_agy_quota", lambda: ("未登录", {}, time.monotonic()))
     status, first = frame._remote_api_new_chat({"model": "agy/main", "agy_workspace": str(tmp_path)})
     assert status == 200, first
     assert frame._switch_current_chat(first["chat_id"])
+    publications = []
+    monkeypatch.setattr(frame, "_publish_remote_nats_event", publications.append)
+    assert frame.answer_list.GetString(0) == "累计暂无"
     frame.input_edit.ChangeValue("execution probe")
     assert frame._on_send_clicked(None)
-    wait_for_wx(lambda: any(turn.get("request_status") == "done" for turn in frame.active_session_turns),
-                "settled AGY turn")
 
     def open_information():
         event = wx.CommandEvent(wx.EVT_MENU.typeId, int(frame._chat_information_menu_id))
@@ -111,20 +113,35 @@ def test_agy_chat_information_reads_and_reopens_provider_usage(
         return frame._chat_information_dialog
 
     expected = [
-        "当前上下文：145 / 2,048 token",
+        "当前上下文：已用 7.1%（145 / 2048 token）",
         "会话累计 token：120",
-        "当前缓存命中：43 token",
-        "累计缓存命中：43 token",
+        "当前缓存命中：47.8%（43 token）",
+        "累计缓存命中：47.8%（43 token）",
     ]
     dialog = open_information()
-    assert list(dialog.information_list.GetStrings())[:4] == expected
+    wait_for_wx(lambda: dialog.information_list.GetString(0) == expected[0], "live AGY context")
+    assert dialog.information_list.GetString(1) == "会话累计 token：暂不可用"
+    dialog.Close()
+    wx_app.Yield()
+    (tmp_path / "finish-execution").touch()
+    wait_for_wx(lambda: any(turn.get("request_status") == "done" for turn in frame.active_session_turns),
+                "settled AGY turn")
+    assert frame.answer_list.GetString(0) == "累计 120"
+    assert any(event.get("type") == "chat_session_usage" and event["chat_id"] == first["chat_id"]
+               and event["session_usage"]["tokens"] == 120 for event in publications)
+    dialog = open_information()
+    rows = list(dialog.information_list.GetStrings())
+    assert rows[:4] == expected
+    assert [row.split("：")[0] for row in rows[4:]] == [
+        "Gemini 周限额", "Gemini 5 小时限额", "Claude 和 GPT 共用周限额", "Claude 和 GPT 共用 5 小时限额",
+    ]
     dialog.Close()
     wx_app.Yield()
     frame.input_edit.ChangeValue("usage second turn")
     assert frame._on_send_clicked(None)
     wait_for_wx(lambda: len(frame.active_session_turns) == 2
                 and frame.active_session_turns[1].get("request_status") == "done", "second settled AGY turn")
-    expected[1:3] = ["会话累计 token：137", "当前缓存命中：0 token"]
+    expected[1:] = ["会话累计 token：137", "当前缓存命中：0 token", "累计缓存命中：完整累计暂不可用（已记录 43 token）"]
     frame.active_session_turns.append({"model": "system", "question": "载入文件夹", "request_status": "done"})
     frame._mark_chat_turns_dirty(start_index=2)
     status, second = frame._remote_api_new_chat({"model": "agy/main", "agy_workspace": str(tmp_path)})
@@ -140,6 +157,10 @@ def test_agy_chat_information_reads_and_reopens_provider_usage(
     frame._flush_chat_state_save()
     archived = frame._find_archived_chat(first["chat_id"])
     archived.pop("turns", None)
+    status, response = frame._remote_api_history_read_ui({"chat_id": first["chat_id"], "limit": 1})
+    assert status == 200
+    assert len(response["chat"]["turns"]) == 1
+    assert response["chat"]["session_usage"]["tokens"] == 137
     assert frame._show_history_chat(first["chat_id"])
     dialog = open_information()
     assert list(dialog.information_list.GetStrings())[:4] == expected
@@ -147,12 +168,13 @@ def test_agy_chat_information_reads_and_reopens_provider_usage(
     wx_app.Yield()
 
 
-def test_agy_quota_late_result_cannot_replace_other_chat_or_steal_focus(
+def test_agy_quota_late_result_cannot_replace_another_source_or_steal_focus(
     frame, tmp_path, wx_app, wait_for_wx, agy_attachment_runtime, monkeypatch,
 ):
-    import time
     import mc_frame_chat_information
 
+    source = SimpleNamespace(pair="default")
+    monkeypatch.setattr(frame, "_read_pair_id", lambda: source.pair)
     first_started = threading.Event()
     first_ready = threading.Event()
     first_finished = threading.Event()
@@ -162,7 +184,7 @@ def test_agy_quota_late_result_cannot_replace_other_chat_or_steal_focus(
             first_started.set()
             first_ready.wait(5)
             first_finished.set()
-            return "", {"周限额": ("93%", None)}, time.monotonic()
+            return "", {"Gemini 周限额": ("93%", None)}, time.monotonic()
         return "未登录", {}, time.monotonic()
 
     monkeypatch.setattr(mc_frame_chat_information, "read_agy_quota", read_quota)
@@ -174,18 +196,19 @@ def test_agy_quota_late_result_cannot_replace_other_chat_or_steal_focus(
     assert first_started.wait(2)
     first_dialog.Close()
     wx_app.Yield()
+    source.pair = "laptop"
     status, second = frame._remote_api_new_chat({"model": "agy/main", "agy_workspace": str(tmp_path)})
     assert status == 200, second
     assert frame._show_chat_information()
     dialog = frame._chat_information_dialog
     dialog.information_list.SetSelection(3)
-    wait_for_wx(lambda: "周限额：未登录" in dialog.information_list.GetStrings(), "new account status")
+    wait_for_wx(lambda: "Gemini 周限额：未登录" in dialog.information_list.GetStrings(), "new account status")
     assert dialog.information_list.GetSelection() == 3
     assert wx.Window.FindFocus() == dialog.information_list
     first_ready.set()
     assert first_finished.wait(2)
     wx_app.Yield()
-    assert "周限额：未登录" in dialog.information_list.GetStrings()
+    assert "Gemini 周限额：未登录" in dialog.information_list.GetStrings()
     dialog.Close()
     wx_app.Yield()
 
@@ -205,34 +228,38 @@ def test_agy_quota_timer_keeps_recent_observation_then_shows_expiry_and_refreshe
     def read_quota():
         if not first_read.is_set():
             first_read.set()
-            return "", {"周限额": ("93%", None)}, clock.now
+            return "", {"Gemini 周限额": ("93%", None)}, clock.now
         refresh_started.set()
         refresh_ready.wait(5)
-        return "", {"周限额": ("94%", None)}, clock.now
+        return "", {"Gemini 周限额": ("94%", None)}, clock.now
 
     monkeypatch.setattr(mc_frame_chat_information, "read_agy_quota", read_quota)
     frame.Show()
     status, created = frame._remote_api_new_chat({"model": "agy/main", "agy_workspace": str(tmp_path)})
     assert status == 200, created
+    frame._request_agy_quota(frame._current_chat_state)
+    assert first_read.wait(2)
     assert frame._show_chat_information()
     dialog = frame._chat_information_dialog
     rows = dialog.information_list.GetStrings
     try:
-        wait_for_wx_main_loop(lambda: "周限额：剩余 93%，重置时间暂不可用" in rows(), "first account quota")
+        wait_for_wx_main_loop(lambda: "Gemini 周限额：剩余 93%，重置时间暂不可用" in rows(), "first account quota")
         dialog.information_list.SetFocus()
         assert wx.Window.FindFocus() == dialog.information_list
         dialog.information_list.SetSelection(5)
         previous = list(rows())
         dialog.refresh_timer.StartOnce(20)
-        wait_for_wx_main_loop(refresh_started.is_set, "periodic AGY quota query")
+        wait_for_wx_main_loop(lambda: not dialog.refresh_timer.IsRunning(), "fresh cache check")
+        assert not refresh_started.is_set()
         assert list(rows()) == previous
-        clock.now += 61
-        dialog.context_timer.StartOnce(20)
-        wait_for_wx_main_loop(lambda: "周限额：已过期" in rows(), "expired observation during query")
+        clock.now += 60
+        dialog.refresh_timer.StartOnce(20)
+        wait_for_wx_main_loop(refresh_started.is_set, "periodic AGY quota query")
+        assert "Gemini 周限额：已过期" in rows()
         assert dialog.information_list.GetSelection() == 5
         assert wx.Window.FindFocus() == dialog.information_list
         refresh_ready.set()
-        wait_for_wx_main_loop(lambda: "周限额：剩余 94%，重置时间暂不可用" in rows(), "refreshed account quota")
+        wait_for_wx_main_loop(lambda: "Gemini 周限额：剩余 94%，重置时间暂不可用" in rows(), "refreshed account quota")
         assert dialog.information_list.GetSelection() == 5
         assert wx.Window.FindFocus() == dialog.information_list
     finally:
