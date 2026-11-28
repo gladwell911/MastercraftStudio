@@ -6,6 +6,7 @@ import pytest
 import wx
 
 import main
+from chat_client import ChatClient
 
 from agy_acp import AgyAcpClient
 from agy_history import _AgyReplay
@@ -58,6 +59,10 @@ for line in sys.stdin:
         update(session, "session_info_update", title="AGY title from live event")
         update(session, "agent_message_chunk", content={"type": "text", "text": "same native context"})
         result = {"stopReason": "end_turn"}
+    elif method == "session/new":
+        result = {"sessionId": session, "configOptions": [{"id": "model", "category": "model",
+            "name": "Model", "type": "select", "currentValue": "gemini-4-neon",
+            "options": [{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}]}]}
     else:
         result = {"sessionId": session}
     write({"id": request["id"], "result": result})
@@ -71,6 +76,94 @@ def _save_mc_agy_owner(frame, session_id, workspace):
         "agy_session_id": session_id, "agy_workspace": str(workspace),
         "agy_native_owner": AgyAcpClient.native_owner(identity, "default"),
     })
+
+
+@pytest.fixture(autouse=True)
+def disable_live_title_requests(monkeypatch):
+    monkeypatch.setattr(ChatClient, "generate_chat_title", lambda *_: "")
+
+
+@pytest.mark.parametrize("source,question,expected", [
+    ("remote", "How do I restore this project?", "项目恢复方法"),
+    ("desktop", "How do I restore this project?", "项目恢复方法"),
+    ("desktop", r'cd /d "C:\code\测试项目"', "测试项目"),
+])
+def test_first_agy_question_uses_the_chinese_title_service(frame, tmp_path, monkeypatch, wait_for_wx,
+                                                          source, question, expected):
+    from test_chat_tool_settings_ui_automation import choose, send
+
+    script = tmp_path / "agy_fixture.py"
+    script.write_text(FAKE_AGY, encoding="utf-8")
+    fixture = tmp_path / "source.json"
+    fixture.write_text(json.dumps({
+        "session": {"sessionId": "app-session", "cwd": str(tmp_path)}, "turns": [],
+    }), encoding="utf-8")
+    monkeypatch.setenv("AGY_TRACE", str(tmp_path / "trace.jsonl"))
+    monkeypatch.setenv("AGY_SOURCE", str(fixture))
+    monkeypatch.setenv("MC_AGY_EXECUTABLE", sys._base_executable)
+    monkeypatch.setattr(AgyAcpClient, "command", staticmethod(
+        lambda executable: [executable, "-u", str(script)]))
+    title_prompts = []
+
+    class TitleClient:
+        def __init__(self, *, api_key, model, timeout):
+            assert model == "doubao-2.0-mini"
+
+        def generate_chat_title(self, prompt):
+            title_prompts.append(prompt)
+            return "项目恢复方法"
+
+    monkeypatch.setattr(main, "ChatClient", TitleClient)
+    monkeypatch.setattr(main, "openrouter_api_key_for_app", lambda: "fixture")
+    if source == "remote":
+        status, created = frame._remote_api_new_chat({"model": "agy/main", "agy_workspace": str(tmp_path)})
+        assert status == 200, created
+        chat_id = created["chat_id"]
+        status, accepted = frame._remote_api_message_ui({"chat_id": chat_id, "text": question, "model": "agy/main"})
+        assert status == 200, accepted
+    else:
+        monkeypatch.setattr(frame, "_workspace_dir_for_codex", lambda: str(tmp_path))
+        monkeypatch.setattr(wx, "MessageBox", lambda message, *_args, **_kwargs: pytest.fail(message))
+        choose(frame.tool_combo, "AGY")
+        before = frame.active_chat_id
+        click = wx.CommandEvent(wx.wxEVT_BUTTON, frame.new_chat_button.GetId())
+        click.SetEventObject(frame.new_chat_button)
+        frame.new_chat_button.GetEventHandler().ProcessEvent(click)
+        wait_for_wx(lambda: frame.active_chat_id != before, "new desktop AGY chat")
+        chat_id = frame.active_chat_id
+        send(frame, question)
+    wait_for_wx(lambda: frame._remote_api_state_ui({"chat_id": chat_id})[1]["turns"][0]["answer"]
+                == "same native context", "first AGY reply")
+    def history():
+        return frame._remote_api_history_read_ui({"chat_id": chat_id})[1]["chat"]
+
+    wait_for_wx(lambda: history()["title"] == expected, "AGY display title")
+    assert title_prompts == ([] if question.startswith("cd ") else [question])
+    assert history()["title_source"] == "auto"
+    assert history()["agy_native_title"] == "AGY title from live event"
+
+    def select_rename(menu):
+        items = {item.GetItemLabelText(): item for item in menu.GetMenuItems()}
+        assert "查看 AGY 原生标题" not in items
+        menu.ProcessEvent(wx.CommandEvent(wx.EVT_MENU.typeId, items["重命名聊天"].GetId()))
+
+    class RenameDialog:
+        def __init__(self, _parent, title):
+            assert title == expected
+
+        def ShowModal(self):
+            return wx.ID_OK
+
+        def get_value(self):
+            return "My manual title"
+
+        def Destroy(self):
+            pass
+
+    monkeypatch.setattr(frame, "PopupMenu", select_rename)
+    monkeypatch.setattr(main, "RenameDialog", RenameDialog)
+    frame._show_history_menu(chat_id)
+    assert (history()["title"], history()["title_source"]) == ("My manual title", "manual")
 
 
 @pytest.mark.parametrize("provider_drive_path", [
@@ -89,7 +182,7 @@ def test_discovers_replays_and_resumes_native_history(
         "expected_cwd": str(project),
         "session": {"sessionId": "terminal-id",
                     "cwd": "/" + project.as_posix() if provider_drive_path else str(project),
-                    "title": "原生标题",
+                    "title": "English from AGY history",
                     "updatedAt": "2026-11-26T06:00:00Z"},
         "turns": [["同文问题", "完整正文和尾标"], ["同文问题", "完整正文和尾标"]],
     }), encoding="utf-8")
@@ -99,17 +192,36 @@ def test_discovers_replays_and_resumes_native_history(
     monkeypatch.setattr(AgyAcpClient, "command", staticmethod(
         lambda executable: [executable, "-u", str(script)]))
     _save_mc_agy_owner(frame, "terminal-id", project)
+    chat_id = "mc-terminal-id"
+    stale = frame.chat_store.load_chat_summary(chat_id)
+    stale.update(title="English from an earlier AGY version", title_source="native")
+    frame.chat_store.upsert_chat(stale)
+    title_prompts = []
+
+    class TitleClient:
+        def __init__(self, **_):
+            pass
+
+        def generate_chat_title(self, question):
+            title_prompts.append(question)
+            return "重复提问记录"
+
+    monkeypatch.setattr(main, "ChatClient", TitleClient)
+    monkeypatch.setattr(main, "openrouter_api_key_for_app", lambda: "fixture")
 
     frame.chat_store.notification_sync(pair_id="default", device_id="private-device",
                                        baseline=0, incarnation="test", secret="test")
 
     def listed():
         return [row for row in frame._remote_api_history_list_ui()[1]["chats"]
-                if row.get("title") == "原生标题"]
+                if row.get("title") == "重复提问记录"]
 
     wait_for_wx(listed, "native history in the existing MC collection")
     row, = listed()
-    chat_id = row["chat_id"]
+    assert row["chat_id"] == chat_id
+    assert title_prompts == ["同文问题"]
+    assert row["title_source"] == "auto"
+    assert row["agy_native_title"] == "English from AGY history"
     assert len(frame._remote_api_history_collection_ui({"collection_page": True})[1]["chats"]) >= 1
     history = frame._remote_api_history_read_ui({"chat_id": chat_id, "limit": 1})[1]
     assert history["has_more"]
@@ -120,9 +232,6 @@ def test_discovers_replays_and_resumes_native_history(
     requests = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
     assert "session/prompt" not in {item["method"] for item in requests}
     assert len({turn["turn_id"] for turn in frame.chat_store.load_turns(chat_id)}) == 2
-    status, alias = frame._remote_api_rename_chat_ui({"chat_id": chat_id, "title": "共享显示名"})
-    assert status == 200, alias
-
     if provider_drive_path:
         # An older associated row keeps its original workspace across refresh.
         legacy = frame._find_archived_chat(chat_id)
@@ -141,7 +250,10 @@ def test_discovers_replays_and_resumes_native_history(
         "AGY live title saved and published",
     )
     live = frame._remote_api_history_read_ui({"chat_id": chat_id})[1]["chat"]
-    assert (live["title"], live["agy_native_title"]) == ("共享显示名", "AGY title from live event")
+    assert (live["title"], live["agy_native_title"]) == ("重复提问记录", "AGY title from live event")
+    assert title_prompts == ["同文问题"]
+    status, alias = frame._remote_api_rename_chat_ui({"chat_id": chat_id, "title": "共享显示名"})
+    assert status == 200, alias
     requests = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
     resumed, = [item["params"] for item in requests if item["method"] == "session/resume"]
     assert (resumed["sessionId"], resumed["cwd"]) == ("terminal-id", str(project))
@@ -226,10 +338,11 @@ def test_provider_busy_blocks_an_original_agy_session_until_a_fresh_check(
     monkeypatch.setenv("MC_AGY_EXECUTABLE", sys._base_executable)
     monkeypatch.setattr(AgyAcpClient, "command", staticmethod(
         lambda executable: [executable, "-u", str(script)]))
+    _save_mc_agy_owner(frame, "busy-original", tmp_path)
 
     def row():
         return next((chat for chat in frame._remote_api_history_list_ui()[1]["chats"]
-                     if chat["title"] == "External busy"), None)
+                     if chat["chat_id"] == "mc-busy-original" and chat.get("agy_native_title") == "External busy"), None)
 
     wait_for_wx(row, "discovered externally busy AGY session")
     chat_id = row()["chat_id"]
@@ -482,7 +595,7 @@ def test_agy_process_exit_keeps_observed_ids_and_never_publishes_a_final(
     db.notification_sync(pair_id="default", device_id="private-device", baseline=0,
                          incarnation="test", secret="test")
     rows = lambda: [row for row in frame._remote_api_history_list_ui()[1]["chats"]
-                    if row["title"] == "Original AGY"]
+                    if row["chat_id"] == "mc-original" and row.get("agy_native_title") == "Original AGY"]
     wait_for_wx_main_loop(rows, "original AGY history")
     owner = rows()[0]["chat_id"]
     scope = {"provider": "agy", "chat_id": owner, "session_id": "original", "request_id": "b" * 32}

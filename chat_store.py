@@ -967,7 +967,9 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
             if not previous or appended or recovered:
                 chat["updated_at"] = max(previous.get("updated_at", 0), snapshot.updated_at)
             if not previous:
-                chat.update(title=snapshot.title or snapshot.cwd, title_source="native",
+                is_agy = snapshot.identity.provider == "agy"
+                chat.update(title="新聊天" if is_agy else snapshot.title or snapshot.cwd,
+                            title_source="default" if is_agy else "native",
                             title_updated_at=snapshot.title_observed_at or snapshot.updated_at,
                             title_revision=1)
             if merge_title:
@@ -1547,6 +1549,16 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
             ).fetchall()
         turns = [payload for payload in (self._json_dict(row["payload_json"]) for row in rows) if payload]
         return self._restore_answer_times(chat_id, turns)
+
+    def load_first_question(self, chat_id: str) -> str:
+        with self._connect() as conn:
+            row = conn.execute(
+                """SELECT json_extract(payload_json, '$.question') AS question FROM turns
+                WHERE chat_id=? AND trim(json_extract(payload_json, '$.question'), char(9,10,13,32)) <> ''
+                ORDER BY turn_index LIMIT 1""",
+                (self.normalize_chat_id(chat_id),),
+            ).fetchone()
+        return str(row["question"]).strip() if row else ""
 
     def _restore_answer_times(self, chat_id: str, turns: list[dict], start: int = 0) -> list[dict]:
         missing = [start + index for index, turn in enumerate(turns)

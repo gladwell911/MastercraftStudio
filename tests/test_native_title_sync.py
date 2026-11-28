@@ -40,7 +40,8 @@ def test_title_observation_fences_late_results_without_writing_stable_poll(tmp_p
     assert store.load_chat_summary(owner)["native_title_observed_at"] == 100
     scope = {"native_identity": identity.chat_id, "agy_session_id": identity.session_id}
     late = store.apply_native_session_title(owner, scope, 0, "agy", "B", 200)
-    assert late["title"] == chat["title"] == "A"
+    assert late["title"] == chat["title"] == "新聊天"
+    assert late["native_title"] == "A"
     assert late["title_revision"] == chat["title_revision"]
     assert late["native_title_revision"] == chat["native_title_revision"]
     assert late["native_title_observed_at"] == 300
@@ -50,15 +51,15 @@ def test_title_observation_fences_late_results_without_writing_stable_poll(tmp_p
     assert chat["native_title_observed_at"] == 300
     stale_write = chat.copy()
     new = store.apply_native_session_title(owner, scope, 0, "agy", "C", 400)
-    assert new["title_revision"] == chat["title_revision"] + 1
+    assert new["title_revision"] == chat["title_revision"]
     assert new["native_title_revision"] == chat["native_title_revision"] + 1
     assert len(writes) == 1
     NativeHistoryMixin._merge_published_title(chat, new)
     NativeHistoryMixin._merge_published_title(chat, late)
-    assert (chat["title"], chat["native_title_observed_at"]) == ("C", 400)
+    assert (chat["title"], chat["native_title_observed_at"]) == ("新聊天", 400)
     store.upsert_chat(stale_write)
     persisted = store.load_chat_summary(owner)
-    assert (persisted["title"], persisted["native_title"], persisted["native_title_observed_at"]) == ("C", "C", 400)
+    assert (persisted["title"], persisted["native_title"], persisted["native_title_observed_at"]) == ("新聊天", "C", 400)
 
 
 def test_save_captured_before_native_adoption_retains_committed_owner_and_title(tmp_path):
@@ -75,8 +76,9 @@ def test_save_captured_before_native_adoption_retains_committed_owner_and_title(
     saved = store.load_chat_summary("legacy")
     assert saved["pinned"] is True
     assert (saved["native_identity"], saved["native_account"], saved["title"]) == (
-        identity.chat_id, "account", "Confirmed",
+        identity.chat_id, "account", "Before",
     )
+    assert saved["native_title"] == "Confirmed"
     store.upsert_chat(dict(pending_save, agy_native_owner="different-owner", title="Different"))
     assert store.load_chat_summary("legacy").get("native_identity") is None
 
