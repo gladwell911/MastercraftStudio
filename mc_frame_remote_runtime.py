@@ -745,6 +745,8 @@ class RemoteRuntimeMixin:
                     desktop_password=config.desktop_password,
                     on_message=self._remote_api_message,
                     on_new_chat=self._remote_api_new_chat,
+                    on_tool_settings_get=lambda payload: self._run_remote_ui_route(self._remote_api_tool_settings_get_ui, payload),
+                    on_tool_settings_set=lambda payload: self._run_remote_ui_route(self._remote_api_tool_settings_set_ui, payload),
                     on_agy_configure=lambda payload: self._run_remote_ui_route(self._remote_api_agy_configure_ui, payload),
                     on_reply_request=lambda payload: self._run_remote_ui_route(self._remote_api_reply_request_ui, payload),
                     on_state=lambda payload: self._run_remote_ui_route(self._remote_api_state_ui, payload),

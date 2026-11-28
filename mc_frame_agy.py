@@ -497,6 +497,7 @@ class AgySessionsMixin:
 
         def finish(options, error):
             self._agy_catalog_pending = False
+            self._agy_settings_catalog_error = "无法读取 AGY 模型目录" if error else ""
             if getattr(self, "_agy_settings_catalog", None):
                 return
             self._agy_settings_catalog = options
@@ -623,7 +624,7 @@ class AgySessionsMixin:
             previous_turn = next((turn for turn in reversed(agy_turns) if turn.get("request_status") != "queued"), {})
             if previous_turn.get("request_status") in {"pending", "running", "unknown"}:
                 raise AgyError("原 AGY 回合的结果待确认，已排队的问题保留。请先同步原生历史。")
-        changed = any(settings.get(key) != previous.get(key) for key in ("model", "effort"))
+        changed = any(settings.get(key) != previous.get(key) for key in ("model", "effort", "mode"))
         return settings, queued or bool(run and changed)
 
     def _schedule_next_agy_tool_turn(self, chat_id, turns):

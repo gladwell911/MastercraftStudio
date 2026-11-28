@@ -38,6 +38,9 @@ Callback = Callable[[dict[str, Any]], tuple[int, dict[str, Any]]]
 CallbackInvoker = Callable[[Callable[[], tuple[int, dict[str, Any]]]], tuple[int, dict[str, Any]]]
 
 
+TOOL_SETTINGS_CAPABILITY = "tool-settings-v1"
+
+
 class RemoteNatsTransport:
     def __init__(
         self,
@@ -48,6 +51,8 @@ class RemoteNatsTransport:
         on_message: Callback | None = None,
         on_new_chat: Callback | None = None,
         on_agy_configure: Callback | None = None,
+        on_tool_settings_get: Callback | None = None,
+        on_tool_settings_set: Callback | None = None,
         on_reply_request: Callback | None = None,
         on_state: Callback | None = None,
         on_rename_chat: Callback | None = None,
@@ -88,6 +93,8 @@ class RemoteNatsTransport:
         self.on_message = on_message
         self.on_new_chat = on_new_chat
         self.on_agy_configure = on_agy_configure
+        self.on_tool_settings_get = on_tool_settings_get
+        self.on_tool_settings_set = on_tool_settings_set
         self.on_reply_request = on_reply_request
         self.on_state = on_state
         self.on_rename_chat = on_rename_chat
@@ -121,6 +128,7 @@ class RemoteNatsTransport:
         self.connection_epoch = uuid.uuid4().hex
         self._sessions: dict[tuple[str, str], tuple[int, str]] = {}
         self._agy_workspace_sessions: set[tuple[str, str]] = set()
+        self._tool_settings_sessions: set[tuple[str, str]] = set()
         self._outbox_locks = {lane: asyncio.Lock() for lane in ("notification", "other")}
         self._outbox_tasks: dict[str, asyncio.Task] = {}
         self._outbox_maintenance_after = 0.0
@@ -304,6 +312,11 @@ class RemoteNatsTransport:
                         and isinstance(client_capabilities, list) and AGY_WORKSPACE_CAPABILITY in client_capabilities):
                     self._agy_workspace_sessions.add(session_key)
                     capabilities.append(AGY_WORKSPACE_CAPABILITY)
+                self._tool_settings_sessions.discard(session_key)
+                if (self.on_tool_settings_get and self.on_tool_settings_set and negotiated_version == 2 and reply_subject
+                        and isinstance(client_capabilities, list) and TOOL_SETTINGS_CAPABILITY in client_capabilities):
+                    self._tool_settings_sessions.add(session_key)
+                    capabilities.append(TOOL_SETTINGS_CAPABILITY)
                 event = build_response_event(request_id=request_id, status=200, body={
                     "accepted": True, "protocol_version": negotiated_version,
                     "capabilities": capabilities,
@@ -337,6 +350,10 @@ class RemoteNatsTransport:
                         if self.chat_attachment_support and reply_subject and negotiated_version == 2 else None
                     )
                 command_type = str(payload.get("type") or "").lower()
+                if command_type in {"tool_settings_get", "tool_settings_set"} and (
+                    not reply_subject or session_key not in self._tool_settings_sessions
+                ):
+                    raise ValueError("TOOL_SETTINGS_CAPABILITY_REQUIRED")
                 agy_capable = session_key in self._agy_workspace_sessions
                 if command_type in {"agy_configure", "new_chat"} and not agy_capable:
                     requested_model = str(payload.get("model") or body_payload.get("model") or "").strip().lower()
@@ -746,6 +763,11 @@ class RemoteNatsTransport:
             return self.on_reply_request(payload)
         if command_type == "state" and callable(self.on_state):
             return self.on_state(payload)
+        if command_type in {"tool_settings_get", "tool_settings_set"}:
+            callback = self.on_tool_settings_get if command_type == "tool_settings_get" else self.on_tool_settings_set
+            if callable(callback):
+                body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+                return callback({**body, **payload})
         if command_type == "agy_configure" and callable(self.on_agy_configure):
             body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
             return self.on_agy_configure({**body, **payload})

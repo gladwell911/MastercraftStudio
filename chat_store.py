@@ -1312,6 +1312,19 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
         saved_scope = dict(self._metadata_from_row(chat), model=chat["model"])
         return saved_scope if all(saved_scope.get(key) == value for key, value in scope.items()) else None
 
+    def save_chat_tool_settings(self, chat_id, revision, model, fields):
+        """Update the pending choices without rewriting native session or title metadata."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            owner = self._turn_owner_conn(conn, chat_id, {"model": model}, revision)
+            if owner is None:
+                return False
+            owner.pop("model", None)
+            owner.update(fields)
+            conn.execute("UPDATE chats SET metadata_json=? WHERE id=?",
+                         (json.dumps(owner, ensure_ascii=False), chat_id))
+            return True
+
     def claim_native_tool_turn(self, chat_id, index, scope, revision, session_key, session_id, queued, pending):
         """Commit the exact FIFO entry before starting a native request."""
         with self._connect() as conn:

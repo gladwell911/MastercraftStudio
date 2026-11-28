@@ -421,6 +421,10 @@ class CodexSessionsMixin:
             if chat.get("codex_service_tier") != tier:
                 self._mark_chat_metadata_dirty(chat)
             chat["codex_service_tier"] = tier
+            pending = self._saved_chat_tool_settings(chat, "codex")
+            if pending and pending.get("speed") != (tier or "standard"):
+                chat["chat_tool_settings"] = {**pending, "speed": tier or "standard"}
+                self._mark_chat_metadata_dirty(chat)
         if chat is getattr(self, "_current_chat_state", None):
             self._current_chat_state["codex_service_tier"] = tier
         self._invalidate_remote_state_cache()
@@ -875,8 +879,14 @@ class CodexSessionsMixin:
         if previous is None:
             return
         before = previous.get("tool_settings") or {}
-        changed = (any(settings.get(key) != before.get(key) for key in ("model", "effort"))
-                   if before.get("model") else settings.get("explicit", False))
+        changed = (
+            (any(settings.get(key) != before.get(key) for key in ("model", "effort"))
+             if before.get("model") else settings.get("explicit", False))
+            or (settings.get("mode") or "default") != (before.get("mode") or "default")
+            or (settings.get("speed") or "standard") != (
+                before.get("speed") or normalize_codex_service_tier(previous.get("codex_service_tier")) or "standard"
+            )
+        )
         if previous.get("request_status") == "queued" or changed:
             turn["codex_settings_force_new"] = True
 
@@ -1268,7 +1278,7 @@ class CodexSessionsMixin:
         target_chat, is_current_target = self._codex_worker_target_chat(chat_id)
         if not isinstance(target_chat, dict):
             return
-        target_chat["codex_service_tier"] = normalize_codex_service_tier(service_tier)
+        target_chat.setdefault("codex_service_tier", normalize_codex_service_tier(service_tier))
         target_turns = self.active_session_turns if is_current_target else target_chat.get("turns")
         if isinstance(target_turns, list) and 0 <= int(turn_idx) < len(target_turns):
             turn = target_turns[int(turn_idx)]

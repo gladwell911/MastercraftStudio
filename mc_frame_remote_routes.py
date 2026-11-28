@@ -12,12 +12,13 @@ from agy_acp import AGY_MODEL_ID, AgyError
 from chat_client import is_openrouter_claude_model, read_openrouter_claude_attachments
 from codex_client import (
     DEFAULT_CODEX_MODEL,
+    codex_cli_config_for_model,
     codex_service_tier_label,
     is_codex_model,
     normalize_codex_service_tier,
 )
 from execution_projection import project_execution_rows
-from kimi_server_client import is_kimi_model
+from kimi_server_client import is_kimi_model, kimi_model_to_server_alias
 from native_history import allows_final_notification
 from chat_store import is_mc_owned_chat
 from mc_frame_presentation import _finite_timestamp, execution_answer_to_plain
@@ -27,6 +28,13 @@ from mc_frame_settings import (
     REQUESTING_TEXT,
     STARTUP_DEFAULT_MODEL_ID,
     VISIBLE_MODEL_IDS,
+)
+
+from mc_frame_tool_settings import (
+    KIMI_PERMISSIONS,
+    TOOL_SETTING_FIELDS,
+    effective_tool_settings,
+    tool_for_route,
 )
 
 import mc_frame_bindings as bindings
@@ -779,6 +787,12 @@ class RemoteRoutesMixin:
         finally:
             prepared.close_unused()
 
+    def _remote_agy_question_will_queue(self, chat, turns, settings):
+        if settings:
+            _, queued = self._agy_desktop_submission(chat, turns, settings)
+            return queued
+        return False
+
     def _remote_chat_attachment_message_ui(
         self, payload: dict, *, agy_preflight=None, agy_prepared=None,
     ) -> tuple[int, dict]:
@@ -817,30 +831,47 @@ class RemoteRoutesMixin:
         attachments = self._resolve_remote_chat_attachments(refs, scope)
         if attachments is None:
             return 409, {"accepted": False, "error": "attachment_reference_unavailable"}
-        if active and self.is_running:
-            return 409, {"accepted": False, "error": "attachment_chat_busy"}
         model, error = self._resolve_remote_message_model(
             payload, target, current_model=self._model_for_chat_selection(target), is_new_chat=False,
         )
         if error:
             return 400, {"accepted": False, "error": error}
+        if not isinstance(target, dict):
+            return 404, {"accepted": False, "error": "找不到此电脑上的聊天"}
+        _, turns, _ = self._chat_target_for_request(chat_id)
+        settings = self._remote_submission_tool_settings(target, model)
+        agy_queued = False
+        if model == AGY_MODEL_ID:
+            try:
+                agy_queued = self._remote_agy_question_will_queue(target, turns, settings)
+            except AgyError as exc:
+                return 409, {"accepted": False, "error": str(exc)}
+        if active and self.is_running and not agy_queued:
+            queued = False
+            if settings and is_codex_model(model):
+                incoming = {"tool_settings": settings}
+                self._prepare_codex_tool_turn(incoming, turns)
+                queued = incoming.get("codex_settings_force_new", False)
+            elif settings and is_kimi_model(model):
+                queued = (any(self._is_kimi_tool_turn_queued(turn) for turn in turns)
+                          or self._kimi_tool_settings_changed(settings, turns))
+            if not queued:
+                return 409, {"accepted": False, "error": "attachment_chat_busy"}
         prepared_attachments = None
-        if isinstance(target, dict) and target.get("agy_workspace") and model != AGY_MODEL_ID:
+        if target.get("agy_workspace") and model != AGY_MODEL_ID:
             return 400, {"accepted": False, "error": "请为其他提供方新建聊天"}
         if model == AGY_MODEL_ID:
-            if not isinstance(target, dict):
-                return 404, {"accepted": False, "error": "找不到此电脑上的 AGY 聊天"}
-            if agy_preflight is not None:
-                _, turns, _ = self._chat_target_for_request(chat_id)
+            if not agy_queued and agy_preflight is not None:
                 try:
                     context = self._agy_attachment_context(target, turns)
                 except AgyError as exc:
                     return 400, {"accepted": False, "error": str(exc)}
                 agy_preflight.append((context, attachments))
                 return 200, {}
-            if agy_prepared is None or agy_prepared.scope != self._agy_chat_scope(target):
-                return 409, {"accepted": False, "error": "AGY 会话已变化，请重新发送附件"}
-            prepared_attachments = agy_prepared
+            if not agy_queued:
+                if agy_prepared is None or agy_prepared.scope != self._agy_chat_scope(target):
+                    return 409, {"accepted": False, "error": "AGY 会话已变化，请重新发送附件"}
+                prepared_attachments = agy_prepared
         elif is_openrouter_claude_model(model):
             try:
                 prepared_attachments = read_openrouter_claude_attachments(model, attachments)
@@ -905,13 +936,23 @@ class RemoteRoutesMixin:
         if isinstance(preview_chat, dict) and preview_chat.get("agy_workspace") and model != AGY_MODEL_ID:
             return 400, {"accepted": False, "message": "请为其他提供方新建聊天"}
         if model == AGY_MODEL_ID:
-            control = self._handle_agy_control(
-                preview_chat, text, expected=str(payload.get("expected_native_turn_id") or ""),
-                send_id=str(payload.get("client_send_id") or ""),
-            )
-            if control is not None:
-                ok, message = control
-                return 200 if ok else 409, {"accepted": ok, "chat_id": preview_chat["id"], "message": message}
+            owner = preview_chat["id"]
+            _, turns, _ = self._chat_target_for_request(owner)
+            settings = self._remote_submission_tool_settings(preview_chat, model)
+            try:
+                independent = text not in {"/stop", "/reply"} and self._remote_agy_question_will_queue(
+                    preview_chat, turns, settings,
+                )
+            except AgyError as exc:
+                return 409, {"accepted": False, "chat_id": owner, "message": str(exc)}
+            if not independent:
+                control = self._handle_agy_control(
+                    preview_chat, text, expected=str(payload.get("expected_native_turn_id") or ""),
+                    send_id=str(payload.get("client_send_id") or ""),
+                )
+                if control is not None:
+                    ok, message = control
+                    return 200 if ok else 409, {"accepted": ok, "chat_id": owner, "message": message}
         if isinstance(preview_chat, dict) and preview_chat.get("codex_terminal_thread"):
             expected_turn = str(payload.get("expected_native_turn_id") or "")
             target_owner = str(preview_chat.get("id") or "")
@@ -1766,6 +1807,122 @@ class RemoteRoutesMixin:
             "turns": [],
             **self._codex_speed_payload_for_chat(chat),
         }
+
+    def _remote_tool_settings_selection(self, chat, turns, route, tool):
+        selected, _ = self._chat_tool_settings_selection({**chat, "turns": turns}, tool)
+        if tool == "codex":
+            config = codex_cli_config_for_model(route)
+            selected.setdefault("model", config.get("model"))
+            selected.setdefault("effort", config.get("model_reasoning_effort"))
+            selected.setdefault("speed", self._codex_service_tier_for_chat(chat) or "standard")
+        elif tool == "agy":
+            selected = {**self._agy_prior_tool_settings(chat), **selected}
+        elif tool == "kimi" and route != "kimi/main":
+            selected.setdefault("model", kimi_model_to_server_alias(route))
+        return selected
+
+    def _remote_tool_settings_target(self, payload):
+        owner = str(payload.get("chat_id") or "").strip()
+        if not owner:
+            return None, (400, {"accepted": False, "message": "缺少聊天 ID"})
+        chat, turns, _ = self._chat_target_for_request(owner)
+        if chat is None:
+            return None, (404, {"accepted": False, "message": "找不到此聊天"})
+        route = self._model_for_chat_selection(chat) or STARTUP_DEFAULT_MODEL_ID
+        tool = tool_for_route(route)
+        if tool not in TOOL_SETTING_FIELDS or payload.get("tool", tool) != tool:
+            return None, (400, {"accepted": False, "message": "当前聊天不支持所请求的工具"})
+        if self._clear_pending_for(owner):
+            return None, (409, {"accepted": False, "message": "正在清空此聊天的上下文，请稍后重试"})
+        return (chat, turns, route, tool), None
+
+    def _remote_tool_settings_catalog(self, chat, tool):
+        if tool == "codex" and not self._codex_settings_catalog:
+            error = self._codex_settings_catalog_error
+            self._request_codex_settings_catalog()
+            return None, error
+        if tool == "kimi" and not self._kimi_settings_catalog:
+            error = self._kimi_settings_catalog_error
+            self._request_kimi_settings_catalog()
+            return None, error
+        options = self._tool_settings_options(tool, chat=chat)
+        if tool == "agy" and not options.get("models"):
+            error = getattr(self, "_agy_settings_catalog_error", "")
+            self._request_agy_settings_catalog()
+            if not self._agy_catalog_pending:
+                error = error or "此电脑暂时无法读取 AGY 模型目录"
+            return None, error
+        if not any(value for value, _ in options.get("models", ())):
+            return None, "此工具当前没有可用模型"
+        if tool == "kimi":
+            options = {**options, "permissions": KIMI_PERMISSIONS}
+        return options, ""
+
+    @staticmethod
+    def _remote_tool_settings_body(owner, tool, options, effective):
+        return {
+            "accepted": True, "chat_id": owner, "tool": tool, "status": "ready", "options": options,
+            "settings": {key: effective[key] for key in TOOL_SETTING_FIELDS[tool] if effective.get(key)},
+        }
+
+    def _remote_api_tool_settings_get_ui(self, payload):
+        target, error = self._remote_tool_settings_target(payload)
+        if error:
+            return error
+        chat, turns, route, tool = target
+        owner = str(payload["chat_id"]).strip()
+        options, catalog_error = self._remote_tool_settings_catalog(chat, tool)
+        if options is None:
+            return 200, {
+                "accepted": True, "chat_id": owner, "tool": tool, "options": {}, "settings": {},
+                "status": "unavailable" if catalog_error else "loading",
+                "message": catalog_error or "正在读取工具目录，请稍后重试",
+            }
+        selected = self._remote_tool_settings_selection(chat, turns, route, tool)
+        effective = effective_tool_settings(tool, options, selected)
+        return 200, self._remote_tool_settings_body(owner, tool, options, effective)
+
+    def _remote_api_tool_settings_set_ui(self, payload):
+        target, error = self._remote_tool_settings_target(payload)
+        if error:
+            return error
+        chat, turns, route, tool = target
+        owner = str(payload["chat_id"]).strip()
+        requested = payload.get("settings")
+        if (not isinstance(requested, dict) or not requested or any(
+            key not in TOOL_SETTING_FIELDS[tool] or not isinstance(value, str) or not value
+            for key, value in requested.items()
+        )):
+            return 400, {"accepted": False, "message": "工具设置的字段或值无效"}
+        options, catalog_error = self._remote_tool_settings_catalog(chat, tool)
+        if options is None:
+            return 409, {"accepted": False, "message": catalog_error or "正在读取工具目录，请稍后重试"}
+        selected = self._remote_tool_settings_selection(chat, turns, route, tool)
+        effective = effective_tool_settings(tool, options, {**selected, **requested})
+        if any(effective.get(key) != value for key, value in requested.items()):
+            return 400, {"accepted": False, "message": "当前模型不支持所选设置，请重新读取目录后再试"}
+        body = self._remote_tool_settings_body(owner, tool, options, effective)
+        update = {"chat_tool_settings": {**body["settings"], "tool": tool}}
+        if tool == "codex":
+            update["chat_tool_settings"]["explicit"] = True
+            update["codex_service_tier"] = normalize_codex_service_tier(effective.get("speed"))
+        if tool == "agy":
+            update["agy_desktop_settings"] = True
+        try:
+            if self._chat_store_enabled and not self.chat_store.save_chat_tool_settings(
+                owner, max(1, int(chat.get("revision") or 1)), chat.get("model", ""), update,
+            ):
+                return 409, {"accepted": False, "message": "此聊天状态已变化，请重新打开工具设置"}
+        except (sqlite3.Error, OSError):
+            return 503, {"accepted": False, "message": "电脑端暂时无法保存工具设置"}
+        chat.update(update)
+        if not self._chat_store_enabled:
+            self._save_state()
+        if self._visible_codex_speed_chat() is chat:
+            self._sync_tool_settings_from_chat(chat, route)
+        self._invalidate_remote_state_cache()
+        self._push_remote_state(owner)
+        return 200, body
 
     def _remote_api_speed_options_ui(self, payload: dict) -> tuple[int, dict]:
         chat_id, chat = self._chat_for_remote_speed_payload(payload)

@@ -748,6 +748,53 @@ def test_mobile_shaped_hello_negotiates_per_session_and_v2_errors_echo_epoch(tmp
     asyncio.run(run())
 
 
+def test_v2_tool_settings_negotiates_and_routes_chat_commands(tmp_path):
+    async def run():
+        store = ChatStore(tmp_path / "tool-settings.db")
+        store.initialize()
+        class CoreClient:
+            def __init__(self):
+                self.response = None
+
+            async def publish(self, subject, payload):
+                self.response = __import__("json").loads(payload)
+
+        client = CoreClient()
+        transport = RemoteNatsTransport(
+            pair_id="default", token="secret", durable_store=store,
+            on_tool_settings_get=lambda payload: (200, {"tool": "codex", "chat_id": payload["chat_id"]}),
+            on_tool_settings_set=lambda payload: (200, {"settings": payload["settings"]}),
+        )
+
+        transport._nats_client = client
+
+        async def command(kind, *, body=None, epoch="", session="phone"):
+            request = {
+                "id": kind, "request_id": kind, "type": kind, "chat_id": "chat-A",
+                "device_id": "mobile", "session_id": session, "protocol_version": 2,
+                "epoch": epoch, "body": body or {},
+            }
+            await transport.handle_command(request, reply_subject="reply")
+            return client.response
+
+        hello = await command("hello", body={
+            "protocol_versions": [2], "capabilities": ["tool-settings-v1"],
+        })
+        assert "tool-settings-v1" in hello["body"]["capabilities"]
+        epoch = hello["body"]["epoch"]
+        read = await command("tool_settings_get", epoch=epoch)
+        assert read["body"] == {"tool": "codex", "chat_id": "chat-A"}
+        write = await command("tool_settings_set", epoch=epoch, body={"settings": {"speed": "fast"}})
+        assert write["body"]["settings"] == {"speed": "fast"}
+
+        old = await command("hello", session="older-phone", body={"protocol_versions": [2]})
+        assert "tool-settings-v1" not in old["body"]["capabilities"]
+        blocked = await command("tool_settings_set", session="older-phone", epoch=old["body"]["epoch"])
+        assert blocked["body"]["error"] == "TOOL_SETTINGS_CAPABILITY_REQUIRED"
+
+    asyncio.run(run())
+
+
 def test_outbox_lanes_backlog_poison_and_restart_preserve_facts(tmp_path):
     async def run():
         path = tmp_path / "backlog.db"
