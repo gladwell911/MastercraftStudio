@@ -852,9 +852,8 @@ class RemoteRoutesMixin:
                 incoming = {"tool_settings": settings}
                 self._prepare_codex_tool_turn(incoming, turns)
                 queued = incoming.get("codex_settings_force_new", False)
-            elif settings and is_kimi_model(model):
-                queued = (any(self._is_kimi_tool_turn_queued(turn) for turn in turns)
-                          or self._kimi_tool_settings_changed(settings, turns))
+            elif is_kimi_model(model):
+                queued = self._kimi_tool_turn_will_queue(settings or {}, turns)
             if not queued:
                 return 409, {"accepted": False, "error": "attachment_chat_busy"}
         prepared_attachments = None

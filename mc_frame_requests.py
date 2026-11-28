@@ -1099,6 +1099,7 @@ class ChatRequestsMixin:
             has_live_turns = active or (
                 isinstance(chat.get("turns"), list) and (
                     source == "terminal" or attachments or chat.get("codex_terminal_thread")
+                    or (is_kimi_model(resolved_model) and self._kimi_should_steer_turn(chat, active))
                     or owner_id in self._chat_turn_dirty_from
                     or any(turn.get("request_status") in {"pending", "running", "queued"} for turn in chat["turns"])
                 )
@@ -1144,9 +1145,7 @@ class ChatRequestsMixin:
             )
         if source == "terminal":
             turn["terminal_notification_pair"] = self._read_pair_id()
-        if expected_kimi_prompt_id and not (
-            settings and self._kimi_tool_settings_changed(settings, turns)
-        ):
+        if expected_kimi_prompt_id and not self._kimi_tool_turn_will_queue(settings or {}, turns):
             turn["kimi_expected_prompt_id"] = expected_kimi_prompt_id
         if attachments:
             turn["attachments"] = attachments

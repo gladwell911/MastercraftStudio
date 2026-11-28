@@ -640,3 +640,51 @@ def test_remote_codex_speed_change_queues_with_snapshot(frame, monkeypatch, wait
     frame._save_state()
     wait_for_wx_main_loop(lambda: len(started) == 2, "queued remote worker")
     assert started == [("first", "standard"), ("second", "fast")]
+
+
+def test_remote_archived_kimi_preserves_fifo_when_settings_return_to_active_values(
+    frame, monkeypatch, wait_for_wx_main_loop,
+):
+    frame._apply_kimi_settings_catalog({
+        "models": [{"model": "example", "display_name": "Kimi Example"}],
+        "default_model": "example",
+    }, "")
+    owner = "remote-kimi-queue"
+    model = "kimi/main"
+    assert frame._remote_api_new_chat_ui({"chat_id": owner, "model": model})[0] == 200
+    monkeypatch.setattr(frame, "_schedule_first_question_auto_title", lambda *_: None)
+    started = []
+
+    def start(chat_id, turn_idx, text, model, **_):
+        _chat, turns, _is_current = frame._chat_target_for_request(chat_id)
+        started.append((text, turns[turn_idx]["tool_settings"]["permission"]))
+
+    monkeypatch.setattr(frame, "_run_kimi_turn_worker", start)
+    assert frame._remote_api_tool_settings_set_ui({
+        "chat_id": owner, "settings": {"permission": "auto"},
+    })[0] == 200
+    assert frame._remote_api_message_ui({"chat_id": owner, "text": "first"})[0] == 200
+    wait_for_wx_main_loop(lambda: len(started) == 1, "first Kimi prompt")
+    frame.active_kimi_session_id = "session"
+    frame.active_kimi_turn_id = "turn"
+    frame.active_kimi_turn_active = True
+    frame._current_chat_state.update(kimi_session_id="session", kimi_turn_active=True)
+    frame._kimi_active_turns[owner] = {
+        "session_id": "session", "turn_id": "turn", "prompt_id": "prompt", "role": "active",
+    }
+    assert frame._remote_api_new_chat_ui({
+        "chat_id": "another-chat", "model": DEFAULT_CODEX_MODEL,
+    })[0] == 200
+
+    for question, permission in (("second", "manual"), ("third", "auto")):
+        assert frame._remote_api_tool_settings_set_ui({
+            "chat_id": owner, "settings": {"permission": permission},
+        })[0] == 200
+        assert frame._remote_api_message_ui({
+            "chat_id": owner, "text": question, "expected_native_turn_id": "prompt",
+        })[0] == 200
+
+    frame._flush_chat_state_save()
+    turns = frame.chat_store.load_chat(owner)["turns"]
+    assert [turn["request_status"] for turn in turns] == ["pending", "queued", "queued"]
+    assert started == [("first", "auto")]

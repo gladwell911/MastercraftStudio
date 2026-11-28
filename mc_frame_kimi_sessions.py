@@ -602,9 +602,7 @@ class KimiSessionsMixin:
             turn = turns[turn_idx]
             prior = turns[:turn_idx]
             settings = turn.get("tool_settings") or {}
-            if not turn.get("kimi_expected_prompt_id") and (
-                    any(self._is_kimi_tool_turn_queued(row) for row in prior)
-                    or (settings.get("tool") == "kimi" and self._kimi_tool_settings_changed(settings, prior))):
+            if not turn.get("kimi_expected_prompt_id") and self._kimi_tool_turn_will_queue(settings, prior):
                 # Both supported servers apply prompt settings to the currently
                 # running main agent, even when they accept the prompt as queued.
                 turn["request_status"] = "queued"
@@ -616,6 +614,10 @@ class KimiSessionsMixin:
             self._run_kimi_turn_worker(chat_id, turn_idx, question, model, from_recovery=False)
 
         bindings.app.threading.Thread(target=_worker, daemon=True).start()
+
+    def _kimi_tool_turn_will_queue(self, settings, prior):
+        return (any(self._is_kimi_tool_turn_queued(row) for row in prior)
+                or (settings.get("tool") == "kimi" and self._kimi_tool_settings_changed(settings, prior)))
 
     @staticmethod
     def _is_kimi_tool_turn_queued(turn):
