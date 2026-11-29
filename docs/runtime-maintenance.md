@@ -51,6 +51,14 @@ $env:MC_CTRL_NAVIGATION_DEBUG = '1'
 
 输出区分全库 `counts` 与 `selected_pair_counts`（outbox/facts/pending），给出两个lane的实际查询计划和首轮、暖态median/p95。完整迁移 `upgrade_ms` 从临时旧schema状态执行真实 `initialize()`，包括新增索引、进度表及播种；它是总elapsed，不是单独写锁持有时间。首轮连接读取不等于清空操作系统缓存。合成数据、真实备份和不同轮次不能混合计算提升倍数。
 
+## Codex App Server 进程回收
+
+Windows 的 stdio App Server 每次启动都建立独立、不可继承的 Job Object。`CreateProcessW` 用 `STARTUPINFOEX` 原子绑定 Job，并只传递三个标准流子端。父进程关闭自己持有的子端管道句柄后恢复启动器。该规则同时覆盖原生可执行文件、npm shim 和 worker 所使用的 stdio 客户端。共享 TUI 继续使用独立的 WebSocket 服务生命周期。
+
+关停先唤醒该进程代次的请求，通过 stdin 发送 EOF，并排空旧输出。超过宽限后终止该 Job，并检查活跃成员归零。宿主异常退出时，Windows 在最后一个 Job 句柄关闭后回收成员。stdout 断开后由外部请求发起替换，旧 reader 的回调无法接管新代。
+
+既有遗留进程产生于旧版，当前 Job 没有它们的归属记录。检查旧实例时应核对可执行路径和进程来源，进程名不足以归属。保持会话目录及日志库完整。源码、冻结候选和日常部署状态见 [当前交接](handoff.md#2026-11-29-windows-codex-历史刷新进程回收)。
+
 ## Codex 代理
 
 共享配置位于 OneDrive MC 数据目录的 `codex-proxy.env`，按 `COMPUTERNAME` 匹配的 `machines/<计算机名>.env` 可逐键覆盖。以 `OneDriveConsumer`（优先）或 `OneDrive` 为根时，MC 数据目录为 `OneDrive/code/data/mc`。配置格式为 `KEY=value`，仅 `HTTP_PROXY`、`HTTPS_PROXY` 和 `NO_PROXY` 应用到 Codex app-server 子进程。配置文件缺失时保留已有环境和可读的共享配置。

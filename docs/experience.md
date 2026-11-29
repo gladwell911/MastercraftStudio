@@ -153,5 +153,5 @@
 - 整目录 symlink/Junction 可以让后续新增、修改和删除的技能直接可达；逐个技能创建链接会漏掉新增目录。旧普通目录迁移到唯一 legacy 路径，失败恢复旧内容；Windows 无 symlink 权限时使用 Junction。清理外链只删节点，检查目标字节与属性不变，不能沿链接修 BOM。
 - schema/mock 只能证明请求形状和调用顺序，原生发现另用非模型 app-server 请求验证。比较全局 home 与私有 home 时保持 extraRoots 等配置相同，核对完整记录和顺序；不能从同名记录存在推断模型最终选中了哪项。
 - Windows 原生程序可能通过 KnownFolder 读取真实 `.agents/skills`，仅设置临时 USERPROFILE/HOME/CODEX_HOME 不足以证明完全隔离。核对所有返回的技能路径并分别记录读写边界，不能只保留探针名称后宣称完全隔离。
-- app-server 重启先显式结束旧进程的 pending 请求，再使旧 reader 失效；用真实等待线程验证立即唤醒，另确认旧 reader 不会失败新进程请求。
+- app-server 重启用旧代的真实等待线程验证立即唤醒，同时核对旧 reader 的响应、断连和停止回调均无法改变替换后的进程。对进程树持有独立 Windows 句柄，再验证根退出、EOF 后代退出和宿主异常退出。以真实 npm shim 的 `cmd.exe`、`node.exe`、`codex.exe` 三层作集成验证，并保留独立 App Server 作为误杀对照。
 - Codex client/worker/packaging 三个纯测试可用 `--noconftest -o pythonpath=.` 避开 autouse wx.App；依赖原有 GUI/数据库夹具的测试仍使用对应 conftest。打包逻辑用临时 DistPath/WorkPath、假构建器和假启动覆盖成功与失败，不运行真实打包或安装版。

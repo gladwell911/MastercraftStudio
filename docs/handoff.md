@@ -2,6 +2,20 @@
 
 更新日期 2026-11-29。日常源码工作树为 `D:/code/sj/mc`，主分支 `main` 跟踪 `origin/main`。本机日常进程的可执行文件为 `D:/code/cx/mc/mc.exe`。三家 CLI 共享会话及跨端复审修补在主分支源码。日常安装沿用现有版本。
 
+## 2026-11-29 Windows Codex 历史刷新进程回收
+
+源码在 `7842b80` 和 `ef8ad41` 完成 Windows Codex stdio 进程回收和审查修补。基线 `d82cc6b` 调用 `close()` 后仍留两个已确认存活的后代。修复后，历史扫描创建的每个临时 App Server 在该次读取结束时回收。已验证的关闭顺序和进程归属见 [Codex App Server 维护](runtime-maintenance.md#codex-app-server-进程回收)。
+
+源码串行回归 156 项通过。真实 npm shim 连续扫描两个隔离 home 共 10 轮，每轮所属进程全部退出，新增历史被读回，独立 Codex 仍运行。共享 TUI 连接与恢复用例通过。独立工程师分别复验首轮 2 项和审查修补 3 项，均通过。两个历史远程发送用例的 `409 tool_catalog_unavailable` 在 `d82cc6b` 同样出现，因此未计入 156 项。
+
+隔离 onedir 的桌面入口导入两个 home 的历史，worker 就绪后读取隔离会话并正常退出。共 9 个被跟踪的 `cmd.exe`、`node.exe` 和 `codex.exe` 句柄进入退出状态。本机管理员令牌触发 `package_mc.ps1 -BuildOnly` 的用户权限门槛，因此候选沿用同一 `zgwd.spec` 和 PyInstaller 参数构建。日常 MC 未更新或启动，既有遗留进程由用户另行处理。后续部署时以实际安装版本和自有进程句柄复核。
+
+从源码重跑核心进程矩阵可执行以下命令。真实历史与共享 TUI 的配置、用例和证据范围见 [实施计划](../_bmad-output/implementation-artifacts/plan-fix-codex-app-server-process-leak.md#verification)。
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q -p no:faulthandler tests/test_codex_app_server_process_windows.py
+```
+
 ## 2026-11-29 跨端复审修补
 
 MC 历史续页沿用首页排除的当前聊天 ID，翻页间切换桌面聊天时各项只出现一次。旧续页游标通过既有 409 响应要求重载列表。桌面后台发送文件时，删除已完成的文件不会创建邀约。发布提交期间远程删除返回可重试冲突，外部移除文件或传输拒绝提交时桌面报告失败。文件发布的本机受理结果与服务端投递分别核对。见 [远程协议](remote-slim-protocol.md)。
