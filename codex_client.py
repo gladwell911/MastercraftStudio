@@ -4,6 +4,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import threading
 import time
 import tomllib
@@ -16,6 +17,7 @@ from datetime import datetime
 
 from context_usage import cache_token_counts, normalize_context_usage
 from browser_open import browser_open_argv, bundled_skill_root
+from codex_windows_process import WindowsCodexProcess, start_windows_process
 from remote_machine_config import resolve_onedrive_sj_root
 
 
@@ -665,9 +667,13 @@ class CodexAppServerClient:
         self.on_event = on_event
         self.timeout = max(int(timeout or DEFAULT_REQUEST_TIMEOUT), 1)
         self.codex_model = str(codex_model or DEFAULT_CODEX_MODEL).strip() or DEFAULT_CODEX_MODEL
-        self._proc: subprocess.Popen[str] | None = None
+        self._proc: subprocess.Popen[str] | WindowsCodexProcess | None = None
         self._stdout_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
+        self._lifecycle_lock = threading.RLock()
+        self._windows_ready: threading.Event | None = None
+        self._windows_reader = threading.local()
+        self._stdout_disconnected = False
         self._send_lock = threading.Lock()
         self._request_lock = threading.Lock()
         self._request_seq = 1
@@ -686,12 +692,20 @@ class CodexAppServerClient:
         self._stderr_tail: deque[str] = deque(maxlen=40)
 
     def close(self) -> None:
-        self._closed = True
-        self._stop_process()
-        codex_home_dir = self._codex_home_dir
-        self._codex_home_dir = None
-        owns_codex_home_dir = bool(self._owns_codex_home_dir)
-        self._owns_codex_home_dir = False
+        reader_proc = getattr(self._windows_reader, "proc", None)
+        if reader_proc is not None and reader_proc is not self._proc:
+            return
+        with self._lifecycle_lock:
+            if reader_proc is not None and reader_proc is not self._proc:
+                return
+            self._closed = True
+            try:
+                self._stop_process()
+            finally:
+                codex_home_dir = self._codex_home_dir
+                self._codex_home_dir = None
+                owns_codex_home_dir = bool(self._owns_codex_home_dir)
+                self._owns_codex_home_dir = False
         if codex_home_dir is not None and owns_codex_home_dir:
             try:
                 shutil.rmtree(codex_home_dir)
@@ -699,7 +713,29 @@ class CodexAppServerClient:
                 pass
 
     def _stop_process(self) -> None:
+        if sys.platform == "win32":
+            reader_proc = getattr(self._windows_reader, "proc", None)
+            if reader_proc is not None and reader_proc is not self._proc:
+                return
+            with self._lifecycle_lock:
+                if reader_proc is None or reader_proc is self._proc:
+                    self._retire_process()
+        else:
+            self._retire_process()
+
+    def _retire_process(self) -> None:
         proc = self._proc
+        if isinstance(proc, WindowsCodexProcess):
+            with self._request_lock:
+                self._proc = None
+                self._initialized = False
+                self._windows_ready.set()
+                self._windows_ready = None
+                self._fail_pending_requests_locked("Codex app-server stopped.", proc)
+            readers = (self._stdout_thread, self._stderr_thread)
+            self._stdout_thread = self._stderr_thread = None
+            proc.shutdown(readers)
+            return
         self._proc = None
         self._fail_pending_requests("Codex app-server stopped.")
         if proc is not None:
@@ -1027,10 +1063,14 @@ class CodexAppServerClient:
         )
 
     def request(self, method: str, params: dict | None = None, timeout: int | None = None) -> dict:
-        self._ensure_started()
+        proc = self._ensure_started()
+        if isinstance(proc, WindowsCodexProcess):
+            return self._request_internal(method, params=params, timeout=timeout, proc=proc)
         return self._request_internal(method, params=params, timeout=timeout)
 
-    def _ensure_started(self) -> None:
+    def _ensure_started(self) -> WindowsCodexProcess | None:
+        if sys.platform == "win32":
+            return self._ensure_windows_started()
         if self._closed:
             raise RuntimeError("Codex app-server has already been closed.")
         proc = self._proc
@@ -1061,6 +1101,59 @@ class CodexAppServerClient:
         self._stderr_thread.start()
         self._initialized = False
         self._initialize()
+
+    def _ensure_windows_started(self) -> WindowsCodexProcess:
+        reader_proc = getattr(self._windows_reader, "proc", None)
+        with self._lifecycle_lock:
+            if reader_proc is not None and reader_proc is not self._proc:
+                raise RuntimeError("Codex app-server stopped before the request could start.")
+            if self._closed:
+                raise RuntimeError("Codex app-server has already been closed.")
+            proc = self._proc
+            start = proc is None or proc.poll() is not None or self._stdout_disconnected
+            if start:
+                self._retire_process()
+                command = self._app_server_command()
+                if self._unload_idle_threads:
+                    command.extend(("-c", "thread_unload_delay_secs=0"))
+                proc = start_windows_process(command, env=self._build_launch_env(), **_windows_popen_kwargs())
+                with self._request_lock:
+                    self._windows_ready = threading.Event()
+                    self._stdout_disconnected = False
+                    self._stderr_tail.clear()
+                    self._proc = proc
+                try:
+                    self._stdout_thread = threading.Thread(target=self._stdout_loop, args=(proc,), daemon=True)
+                    self._stderr_thread = threading.Thread(target=self._stderr_loop, args=(proc,), daemon=True)
+                    self._stdout_thread.start()
+                    self._stderr_thread.start()
+                except BaseException:
+                    self._retire_process()
+                    raise
+            ready = self._windows_ready
+
+        if start:
+            try:
+                response = self._initialize_request(proc)
+                self._send_windows_json(proc, {"method": "initialized"})
+                with self._request_lock:
+                    if proc is self._proc and not self._stdout_disconnected:
+                        self.server_user_agent = str(response.get("userAgent") or "")
+                        self._initialized = True
+                        ready.set()
+                    else:
+                        raise RuntimeError("Codex app-server stopped during initialization.")
+            except BaseException:
+                with self._lifecycle_lock:
+                    if proc is self._proc:
+                        self._retire_process()
+                raise
+        else:
+            ready.wait()
+        with self._request_lock:
+            if proc is not self._proc or self._stdout_disconnected or not self._initialized:
+                raise RuntimeError("Codex app-server stopped before the request could start.")
+        return proc
 
     def set_next_launch_model(self, model: str, effort: str | None) -> None:
         # Per-turn overrides apply to a running server. Update future launches
@@ -1110,19 +1203,23 @@ class CodexAppServerClient:
             return
         self._initializing = True
         try:
-            response = self._request_internal(
-                "initialize",
-                {
-                    "clientInfo": {"name": "zgwd", "version": "1.0"},
-                    "capabilities": {"experimentalApi": True},
-                },
-                timeout=DEFAULT_INITIALIZE_TIMEOUT,
-            )
+            response = self._initialize_request()
             self.server_user_agent = str(response.get("userAgent") or "")
             self._send_json({"method": "initialized"})
             self._initialized = True
         finally:
             self._initializing = False
+
+    def _initialize_request(self, proc=None) -> dict:
+        return self._request_internal(
+            "initialize",
+            {
+                "clientInfo": {"name": "zgwd", "version": "1.0"},
+                "capabilities": {"experimentalApi": True},
+            },
+            timeout=DEFAULT_INITIALIZE_TIMEOUT,
+            **({"proc": proc} if proc is not None else {}),
+        )
 
     def _next_request_id(self) -> int:
         with self._request_lock:
@@ -1130,12 +1227,25 @@ class CodexAppServerClient:
             self._request_seq += 1
         return request_id
 
-    def _request_internal(self, method: str, params: dict | None = None, timeout: int | None = None) -> dict:
+    def _request_internal(self, method: str, params: dict | None = None, timeout: int | None = None, *, proc=None) -> dict:
         request_id = self._next_request_id()
         waiter = threading.Event()
         with self._request_lock:
-            self._pending_requests[request_id] = {"event": waiter, "result": None, "error": None}
-        self._send_json({"id": request_id, "method": method, "params": params or {}})
+            if proc is not None and (proc is not self._proc or self._stdout_disconnected):
+                raise RuntimeError(f"Codex app-server request failed: {method}: Codex app-server stopped.")
+            self._pending_requests[request_id] = {"event": waiter, "result": None, "error": None, "proc": proc}
+        payload = {"id": request_id, "method": method, "params": params or {}}
+        try:
+            if proc is None:
+                self._send_json(payload)
+            else:
+                self._send_windows_json(proc, payload)
+        except BaseException:
+            with self._request_lock:
+                failed = self._pending_requests.pop(request_id, {})
+            if not failed.get("error"):
+                raise
+            raise RuntimeError(f"Codex app-server request failed: {method}: {failed['error']['message']}") from None
         wait_seconds = max(int(timeout or self.timeout), 1)
         if not waiter.wait(wait_seconds):
             with self._request_lock:
@@ -1154,7 +1264,10 @@ class CodexAppServerClient:
         return result if isinstance(result, dict) else {}
 
     def _send_json(self, payload: dict) -> None:
-        proc = self._proc
+        proc = getattr(self._windows_reader, "proc", None) or self._proc
+        if isinstance(proc, WindowsCodexProcess):
+            self._send_windows_json(proc, payload)
+            return
         if proc is None or proc.stdin is None or proc.poll() is not None:
             raise RuntimeError(self._app_server_transport_error())
         line = json.dumps(payload, ensure_ascii=False)
@@ -1164,6 +1277,16 @@ class CodexAppServerClient:
                 proc.stdin.flush()
             except (BrokenPipeError, OSError, ValueError) as exc:
                 raise RuntimeError(self._app_server_transport_error()) from exc
+
+    def _send_windows_json(self, proc: WindowsCodexProcess, payload: dict) -> None:
+        if proc is not self._proc:
+            raise RuntimeError("Codex app-server stopped.")
+        try:
+            proc.send(json.dumps(payload, ensure_ascii=False) + "\n")
+        except (OSError, ValueError) as exc:
+            if proc is not self._proc:
+                raise RuntimeError("Codex app-server stopped.") from exc
+            raise RuntimeError(self._app_server_transport_error()) from exc
 
     def _app_server_transport_error(self) -> str:
         proc = self._proc
@@ -1177,9 +1300,14 @@ class CodexAppServerClient:
         proc = proc if proc is not None else self._proc
         if proc is None or proc.stdout is None:
             return
+        windows = isinstance(proc, WindowsCodexProcess)
+        if windows:
+            self._windows_reader.proc = proc
         try:
             for raw_line in proc.stdout:
                 if proc is not self._proc:
+                    if windows:
+                        continue
                     break
                 line = str(raw_line or "").strip()
                 if not line:
@@ -1190,7 +1318,16 @@ class CodexAppServerClient:
                     continue
                 self._handle_message(message)
         finally:
-            if proc is self._proc:
+            if windows:
+                proc.stdout.close()
+                with self._request_lock:
+                    current = proc is self._proc
+                    if current:
+                        self._stdout_disconnected = True
+                        self._fail_pending_requests_locked("Codex app-server disconnected.", proc)
+                if current and not self._closed:
+                    self._emit_event(CodexEvent(type="transport_error", text="Codex app-server disconnected."))
+            elif proc is self._proc:
                 if not self._closed:
                     self._emit_event(CodexEvent(type="transport_error", text="Codex app-server disconnected."))
                 self._fail_pending_requests("Codex app-server disconnected.")
@@ -1199,28 +1336,43 @@ class CodexAppServerClient:
         proc = proc if proc is not None else self._proc
         if proc is None or proc.stderr is None:
             return
-        for raw_line in proc.stderr:
-            if proc is not self._proc:
-                break
-            line = str(raw_line or "").strip()
-            if line:
-                self._stderr_tail.append(line)
-                self._emit_event(
-                    CodexEvent(
-                        type="stderr",
-                        text=line,
-                        raw_text=line,
-                        subtype="stderr",
-                        display_kind="error",
+        windows = isinstance(proc, WindowsCodexProcess)
+        if windows:
+            self._windows_reader.proc = proc
+        try:
+            for raw_line in proc.stderr:
+                if proc is not self._proc:
+                    if windows:
+                        continue
+                    break
+                line = str(raw_line or "").strip()
+                if line:
+                    with self._request_lock:
+                        if proc is not self._proc:
+                            continue
+                        self._stderr_tail.append(line)
+                    self._emit_event(
+                        CodexEvent(
+                            type="stderr",
+                            text=line,
+                            raw_text=line,
+                            subtype="stderr",
+                            display_kind="error",
+                        )
                     )
-                )
+        finally:
+            if windows:
+                proc.stderr.close()
 
     def _fail_pending_requests(self, message: str) -> None:
         with self._request_lock:
-            for state in self._pending_requests.values():
-                state["error"] = {"message": message}
-            pending = list(self._pending_requests.values())
-        for state in pending:
+            self._fail_pending_requests_locked(message)
+
+    def _fail_pending_requests_locked(self, message: str, proc=None) -> None:
+        for state in self._pending_requests.values():
+            if proc is not None and state.get("proc") is not proc:
+                continue
+            state["error"] = {"message": message}
             event = state.get("event")
             if isinstance(event, threading.Event):
                 event.set()
@@ -1257,15 +1409,16 @@ class CodexAppServerClient:
 
     def _handle_response(self, message: dict) -> None:
         request_id = message.get("id")
+        proc = getattr(self._windows_reader, "proc", None)
         with self._request_lock:
             state = self._pending_requests.get(request_id)
-        if not state:
-            return
-        state["result"] = message.get("result")
-        state["error"] = message.get("error")
-        event = state.get("event")
-        if isinstance(event, threading.Event):
-            event.set()
+            if not state or (proc is not None and (proc is not self._proc or state.get("proc") is not proc)):
+                return
+            state["result"] = message.get("result")
+            state["error"] = message.get("error")
+            event = state.get("event")
+            if isinstance(event, threading.Event):
+                event.set()
 
     def _emit_protocol_event(self, method: str, params: dict, raw: dict) -> None:
         if method == "thread/name/updated":
@@ -1452,13 +1605,19 @@ class CodexAppServerClient:
     def _emit_event(self, event: CodexEvent) -> None:
         if event.origin_timestamp is None:
             event.origin_timestamp = _provider_origin_timestamp(event.data, event.params)
-        if event.type == "token_count" and event.usage:
-            self.last_context_usage = event.usage
+        proc = getattr(self._windows_reader, "proc", None)
+        with self._request_lock:
+            if proc is not None and proc is not self._proc:
+                return
+            if event.type == "token_count" and event.usage:
+                self.last_context_usage = event.usage
         if callable(self.on_event):
             try:
                 self.on_event(event)
             except Exception:
-                self.last_context_usage = None
+                with self._request_lock:
+                    if proc is None or proc is self._proc:
+                        self.last_context_usage = None
                 raise
 
 

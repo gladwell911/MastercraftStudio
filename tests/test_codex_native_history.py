@@ -1,8 +1,11 @@
 """Codex inventory and exact continuation through desktop and remote entry points."""
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -107,6 +110,98 @@ def codex_homes(tmp_path, monkeypatch, request):
 
         yield ordinary, private, work, other_work, calls, native
         http.shutdown()
+
+
+@real_codex
+@pytest.mark.skipif(sys.platform != "win32", reason="requires the Windows npm CLI")
+def test_repeated_native_history_scans_reap_each_npm_shim_tree(codex_homes, frame, monkeypatch, wait_for_wx):
+    import ctypes
+    from ctypes import wintypes
+
+    import codex_history
+    import mc_frame_native_history
+    from codex_client import CodexAppServerClient, DEFAULT_CODEX_MODEL
+    from codex_windows_process import _api
+    from test_codex_app_server_process_windows import ProcessHandle
+
+    shim = os.getenv("MC_TEST_CODEX_NPM_SHIM") or shutil.which("codex.cmd")
+    if not shim:
+        pytest.skip("requires the real npm codex.cmd shim")
+
+    class JobProcesses(ctypes.Structure):
+        _fields_ = [("assigned", wintypes.DWORD), ("listed", wintypes.DWORD), ("pids", ctypes.c_size_t * 16)]
+
+    ordinary, private, work, other_work, _, native = codex_homes
+    expected = {}
+    for owner, home, cwd in (("mc-ordinary", ordinary, work), ("mc-private", private, other_work)):
+        session_id = native(home, cwd, f"First question for {owner}")
+        expected[owner] = session_id
+        frame.chat_store.upsert_chat({"id": owner, "model": DEFAULT_CODEX_MODEL, "codex_thread_id": session_id,
+                                      "codex_storage_id": os.path.normcase(str(home))})
+
+    frame._native_history_timer.Stop()
+    if frame._native_history_worker is not None:
+        wait_for_wx(lambda: not frame._native_history_worker.is_alive(), "initial history scan")
+    monkeypatch.setattr(mc_frame_native_history, "find_agy_executable", lambda: None)
+    monkeypatch.setenv("CODEX_BIN", shim)
+    inspected = []
+
+    class InspectedReaderClient(CodexAppServerClient):
+        def close(self):
+            proc = self._proc
+            home = self._codex_home_dir
+            if proc is None:
+                super().close()
+                return
+            members = JobProcesses()
+            with ExitStack() as cleanup:
+                try:
+                    assert _api.QueryInformationJobObject(proc._job, 3, ctypes.byref(members),
+                                                          ctypes.sizeof(members), None)
+                    assert members.assigned == members.listed >= 3  # cmd.exe, node.exe and codex.exe
+                    handles = []
+                    for pid in members.pids[:members.listed]:
+                        process = ProcessHandle(pid)
+                        handles.append(process)
+                        cleanup.callback(process.cleanup)
+                    assert all(not process.exited() for process in handles)
+                finally:
+                    super().close()
+                inspected.append((home, [process.exited(1) for process in handles]))
+
+    monkeypatch.setattr(codex_history, "CodexAppServerClient", InspectedReaderClient)
+    executable = os.environ["MC_TEST_CODEX_NATIVE"]
+    independent_home = ordinary.parent / "independent"
+    independent_home.mkdir()
+    independent = subprocess.Popen([executable, "app-server", "--listen", "stdio://"], stdin=subprocess.PIPE,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   env=dict(os.environ, CODEX_HOME=str(independent_home)),
+                                   creationflags=subprocess.CREATE_NO_WINDOW)
+    try:
+        for cycle in range(10):
+            if cycle == 5:
+                assert native(ordinary, work, "resume", expected["mc-ordinary"], "Second ordinary question") == (
+                    expected["mc-ordinary"]
+                )
+            inspected.clear()
+            frame._native_history_last_scan = 0.0
+            frame._request_native_history_refresh()
+            wait_for_wx(lambda: not frame._native_history_worker.is_alive(), f"npm shim history scan {cycle + 1}",
+                        timeout=20)
+            assert {home for home, _ in inspected} == {ordinary, private}
+            assert len(inspected) == 2
+            assert all(all(not_running) for _, not_running in inspected)
+            assert independent.poll() is None
+        chat = frame.chat_store.load_chat("mc-ordinary")
+        assert [turn["question"] for turn in chat["turns"]] == ["First question for mc-ordinary",
+                                                               "Second ordinary question"]
+    finally:
+        independent.stdin.close()
+        try:
+            independent.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            independent.kill()
+            independent.wait(timeout=5)
 
 
 @real_codex

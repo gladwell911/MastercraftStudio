@@ -940,8 +940,11 @@ def test_ensure_started_uses_resolved_launch_command(monkeypatch, tmp_path):
         lambda cwd=None: ({"CODEX_HOME": r"C:\\tmp\\codex-home"}, Path(r"C:\\tmp\\codex-home")),
     )
     monkeypatch.setattr(codex_client.subprocess, "Popen", _popen)
+    monkeypatch.setattr(codex_client, "start_windows_process", _popen)
     monkeypatch.setattr(codex_client.threading, "Thread", lambda *args, **kwargs: SimpleNamespace(start=lambda: None))
     monkeypatch.setattr(client, "_initialize", lambda: seen.setdefault("initialized", True))
+    monkeypatch.setattr(client, "_initialize_request", lambda _: seen.setdefault("initialized", True) and {})
+    monkeypatch.setattr(client, "_send_windows_json", lambda *_: None)
 
     client._ensure_started()
 
@@ -981,9 +984,12 @@ def test_ensure_started_hides_windows_console_for_codex(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(codex_client.os, "name", "nt")
     monkeypatch.setattr(codex_client.subprocess, "Popen", _popen)
+    monkeypatch.setattr(codex_client, "start_windows_process", _popen)
     monkeypatch.setattr(codex_client.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
     monkeypatch.setattr(codex_client.threading, "Thread", lambda *args, **kwargs: SimpleNamespace(start=lambda: None))
     monkeypatch.setattr(client, "_initialize", lambda: seen.setdefault("initialized", True))
+    monkeypatch.setattr(client, "_initialize_request", lambda _: seen.setdefault("initialized", True) and {})
+    monkeypatch.setattr(client, "_send_windows_json", lambda *_: None)
 
     client._ensure_started()
 
@@ -1463,7 +1469,13 @@ def test_onedrive_proxy_values_reach_real_codex_child(monkeypatch, tmp_path):
     monkeypatch.setenv("HTTP_PROXY", "inherited")
     script = tmp_path / "print_env.py"
     script.write_text(
-        f"import json, os\nprint(json.dumps([os.getenv(key) for key in {keys!r}]), flush=True)\n",
+        "import json, os, sys\n"
+        "for line in sys.stdin:\n"
+        "    request = json.loads(line)\n"
+        "    if 'id' not in request:\n"
+        "        continue\n"
+        f"    result = {{'values': [os.getenv(key) for key in {keys!r}]}}\n"
+        "    print(json.dumps({'id': request['id'], 'result': result}), flush=True)\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(codex_client, "build_codex_app_server_command", lambda **_: [sys.executable, str(script)])
@@ -1472,14 +1484,8 @@ def test_onedrive_proxy_values_reach_real_codex_child(monkeypatch, tmp_path):
         monkeypatch.setenv("COMPUTERNAME", machine)
         client = codex_client.CodexAppServerClient()
         client._codex_home_dir = tmp_path / "codex-home"
-        monkeypatch.setattr(client, "_initialize", lambda: None)
-        monkeypatch.setattr(client, "_stdout_loop", lambda _: None)
-        monkeypatch.setattr(client, "_stderr_loop", lambda _: None)
         try:
-            client._ensure_started()
-            stdout, _ = client._proc.communicate(timeout=5)
-            assert client._proc.returncode == 0
-            return json.loads(stdout)
+            return client.request("fixture/read-environment", timeout=5)["values"]
         finally:
             client.close()
 
