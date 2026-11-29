@@ -45,8 +45,15 @@ for line in sys.stdin:
     if request.get("method") == "exit":
         os._exit(9)
     if request.get("method") == "stop-reading":
+        Path(report + ".ready-to-block").touch()
+        assert os.read(sys.stdin.fileno(), 1) == b"{"
         Path(report + ".blocked").touch()
         time.sleep(60)
+    if request.get("method") == "close-output":
+        os.close(sys.stdout.fileno())
+        time.sleep(60)
+    if request.get("method") == "fixture/check":
+        print(json.dumps({"id": request["id"], "result": {"pid": os.getpid()}}), flush=True)
     if request.get("method") == "send-event":
         print(json.dumps({"method": "fixture/event"}), flush=True)
 if mode == "eof":
@@ -113,10 +120,13 @@ def launched_server(tmp_path, monkeypatch):
     monkeypatch.setenv("CODEX_BIN", str(launcher))
 
     with contextlib.ExitStack() as cleanup:
-        def configure(mode):
+        def configure(mode, *, direct=False):
             launcher.write_text(f'@echo off\n"{sys._base_executable}" "{fixture}" {mode} "{report}" %*\n',
                                 encoding="utf-8")
-            return CodexAppServerClient(native_home=home, use_native_config=True)
+            client = CodexAppServerClient(native_home=home, use_native_config=True)
+            if direct:
+                client._app_server_command = lambda: [sys._base_executable, str(fixture), mode, str(report)]
+            return client
 
         def processes():
             wait_for_file(report)
@@ -235,18 +245,18 @@ def test_close_wakes_a_request_while_stdin_write_is_stalled(launched_server):
         client._ensure_started()
         descendants = processes()
         client._send_json({"method": "stop-reading"})
-        wait_for_file(report.with_name(report.name + ".blocked"))
+        wait_for_file(report.with_name(report.name + ".ready-to-block"))
         with ThreadPoolExecutor(max_workers=2) as executor:
             request = executor.submit(client.request, "fixture/blocked", {"body": "x" * (8 * 1024 * 1024)})
-            deadline = time.monotonic() + 5
-            while not client._pending_requests:
-                assert time.monotonic() < deadline
-                time.sleep(0.01)
-            assert not request.done()
-            closed = executor.submit(client.close)
-            with pytest.raises(RuntimeError, match="stopped"):
-                request.result(timeout=1)
-            closed.result(timeout=5)
+            try:
+                wait_for_file(report.with_name(report.name + ".blocked"))
+                assert not request.done()
+                closed = executor.submit(client.close)
+                with pytest.raises(RuntimeError, match="stopped"):
+                    request.result(timeout=1)
+                closed.result(timeout=5)
+            finally:
+                client.close()
         assert all(process.exited(1) for process in descendants)
     finally:
         client.close()
@@ -289,32 +299,118 @@ def test_retired_reader_callback_cannot_stop_the_replacement(launched_server):
         client.close()
 
 
-def test_job_assignment_failure_reaps_launcher_before_it_can_run(launched_server, monkeypatch):
+def test_stdout_eof_rejects_reader_restart_while_launcher_is_alive(launched_server):
+    configure, processes, report, _ = launched_server
+    client = configure("ignore-eof", direct=True)
+    callback_finished = threading.Event()
+    outcomes = []
+
+    def on_event(event):
+        if event.type == "transport_error":
+            try:
+                outcomes.append(client.request("fixture/check"))
+            except RuntimeError as exc:
+                outcomes.append(exc)
+            finally:
+                callback_finished.set()
+
+    client.on_event = on_event
+    try:
+        old = client._ensure_started()
+        descendants = processes()
+        client._send_json({"method": "close-output"})
+        assert callback_finished.wait(8)
+        assert isinstance(outcomes[0], RuntimeError), outcomes
+        assert client._proc is old
+        assert old.poll() is None
+        assert all(not process.exited() for process in descendants)
+        report.unlink()
+        replacement = client.request("fixture/check")
+        assert replacement["pid"] != old.pid
+        assert all(process.exited(1) for process in descendants)
+        new_descendants = processes()
+        client.close()
+        assert all(process.exited(1) for process in new_descendants)
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("owned", [True, False])
+def test_close_preserves_shutdown_error_and_cleans_only_owned_home(launched_server, monkeypatch, owned):
+    configure, _, _, _ = launched_server
+    client = configure("eof")
+    client._owns_codex_home_dir = owned
+    home = client._codex_home_dir
+    proc = client._ensure_started()
+    shutdown = proc.shutdown
+    shutdown_error = TimeoutError("fixture shutdown timeout")
+
+    def fail_shutdown(readers):
+        shutdown(readers)
+        raise shutdown_error
+
+    monkeypatch.setattr(proc, "shutdown", fail_shutdown)
+    try:
+        with pytest.raises(TimeoutError) as exc:
+            client.close()
+        assert exc.value is shutdown_error
+        assert home.exists() is not owned
+    finally:
+        client.close()
+
+
+def test_invalid_creation_job_releases_handles_without_starting_launcher(launched_server, monkeypatch):
     import ctypes
+    from ctypes import wintypes
     import _winapi
 
-    from codex_windows_process import _api
+    from codex_windows_process import _api, _PROC_THREAD_ATTRIBUTE_JOB_LIST
 
     configure, _, report, _ = launched_server
     client = configure("eof")
-    process_handles = []
+    update = _api.UpdateProcThreadAttribute
+    create_job = _api.CreateJobObjectW
+    create_process = _api.CreateProcessW
+    fdopen = os.fdopen
+    jobs = []
+    children = []
+    streams = []
 
-    def reject_assignment(job, process):
-        current = _winapi.GetCurrentProcess()
-        process_handles.append(_winapi.DuplicateHandle(current, process, current, 0, False, 2))
-        ctypes.set_last_error(5)
-        return False
+    def track_job(*args):
+        job = create_job(*args)
+        jobs.append(job)
+        return job
 
-    monkeypatch.setattr(_api, "AssignProcessToJobObject", reject_assignment)
+    def invalidate_job_attribute(attributes, flags, attribute, value, *remaining):
+        if attribute == _PROC_THREAD_ATTRIBUTE_JOB_LIST:
+            ctypes.cast(value, ctypes.POINTER(wintypes.HANDLE))[0] = -1
+        return update(attributes, flags, attribute, value, *remaining)
+
+    def track_process(*args):
+        launched = create_process(*args)
+        children.append(launched)
+        return launched
+
+    def track_stream(*args, **kwargs):
+        stream = fdopen(*args, **kwargs)
+        streams.append(stream)
+        return stream
+
+    monkeypatch.setattr(_api, "CreateJobObjectW", track_job)
+    monkeypatch.setattr(_api, "UpdateProcThreadAttribute", invalidate_job_attribute)
+    monkeypatch.setattr(_api, "CreateProcessW", track_process)
+    monkeypatch.setattr(os, "fdopen", track_stream)
     try:
-        with pytest.raises(PermissionError):
+        with pytest.raises(OSError):
             client._ensure_started()
-        assert len(process_handles) == 1
-        assert _winapi.WaitForSingleObject(process_handles[0], 0) == _winapi.WAIT_OBJECT_0
+        assert children == [False]
         assert not report.exists()
+        assert len(streams) == 3 and all(stream.closed for stream in streams)
+        assert len(jobs) == 1
+        with pytest.raises(OSError) as closed:
+            _winapi.WaitForSingleObject(jobs[0], 0)
+        assert closed.value.winerror == 6  # ERROR_INVALID_HANDLE
     finally:
-        for handle in process_handles:
-            _winapi.CloseHandle(handle)
         client.close()
 
 
@@ -341,3 +437,51 @@ def test_host_killed_without_close_reaps_job(launched_server, tmp_path):
     assert all(not process.exited() for process in descendants)
     stop_host()
     assert all(process.exited(5) for process in descendants)
+
+
+def test_host_killed_when_create_process_returns_reaps_launcher(launched_server, tmp_path):
+    configure, _, report, cleanup = launched_server
+    client = configure("ignore-eof")
+    host_source = """
+import ctypes
+from pathlib import Path
+import sys
+import time
+
+from codex_client import CodexAppServerClient
+from codex_windows_process import _api, _ProcessInfo
+
+create = _api.CreateProcessW
+ready = Path(sys.argv[2])
+
+def pause_at_creation(*args):
+    result = create(*args)
+    if result:
+        info = ctypes.cast(args[-1], ctypes.POINTER(_ProcessInfo)).contents
+        temporary = ready.with_suffix('.tmp')
+        temporary.write_text(str(info.pid))
+        temporary.replace(ready)
+        time.sleep(60)
+    return result
+
+_api.CreateProcessW = pause_at_creation
+CodexAppServerClient(native_home=Path(sys.argv[1]), use_native_config=True)._ensure_started()
+"""
+    ready = tmp_path / "launcher pid"
+    python_root = os.path.dirname(os.path.dirname(__file__))
+    host = subprocess.Popen([sys._base_executable, "-c", host_source, str(client._codex_home_dir), str(ready)],
+                            cwd=python_root)
+
+    def stop_host():
+        if host.poll() is None:
+            host.kill()
+        host.wait(timeout=5)
+
+    cleanup.callback(stop_host)
+    wait_for_file(ready)
+    launcher = ProcessHandle(int(ready.read_text()))
+    cleanup.callback(launcher.cleanup)
+    assert not launcher.exited()
+    assert not report.exists()  # The intercepted launcher is still suspended.
+    stop_host()
+    assert launcher.exited(1)

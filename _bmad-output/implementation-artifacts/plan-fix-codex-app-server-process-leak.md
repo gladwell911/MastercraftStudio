@@ -4,9 +4,9 @@ type: 'bugfix'
 ticket: ''
 created: '2026-11-29'
 status: 'built'
-baseline_revision: 'd82cc6b06bdf57e12fa6c8d0d5584296c460cfc1'
-route: 'full'
-route_source: 'auto'
+baseline_revision: '7842b801ca5522b89cd03fa015da2aa2134c1aa4'
+route: 'oneshot'
+route_source: 'pinned'
 review: 'none'
 review_source: 'pinned'
 lenses_ran: []
@@ -61,6 +61,11 @@ MC 每次后台刷新 Codex 历史都会为每个独立存储目录临时启动�
 
 ## Implementation Notes
 
+- 审查修补在同一个 `STARTUPINFOEX` 中设置 Job 列表和三个标准流句柄清单，保留挂起直到父端关闭子管道句柄，再恢复主线程。失败由同一 Job 回收。
+- Windows reader 在传输 EOF 回调中无法创建或替换进程。外部调用重新连接时先回收旧进程树。
+- `close()` 即使关停超时也尝试清理客户端自有的临时 home，并继续抛出原异常。持久 home 仍由调用者持有。
+- 大帧回归用夹具只读首字节后暂停读入，使用握手标记证明已进入真实管道写入，随后验证关闭唤醒请求。
+
 - Windows stdio 挂起创建启动器，仅向其传递三个标准流子端，再完成 Job 归属并恢复主线程。关闭先退休进程代次并唤醒请求，再由 stdin 写线程发 EOF。stdout/stderr 继续排空，超时仅终止本次 Job 并查证活跃成员归零。
 - 真实红测在固定基线发现两个后代的进程句柄均未退出。源码通过 Windows 真实进程矩阵、两个隔离 home 的 10 轮 npm shim 扫描及共享 TUI。两个既有历史测试的 `409 tool_catalog_unavailable` 也在固定基线复现。
 - 隔离候选 `mc.exe` 导入两个 home 的历史，扫描产生的 6 个进程句柄均退出。`mc_worker.exe` 就绪、读取真实隔离会话并以 0 退出，所属 3 个进程句柄均退出。
@@ -74,7 +79,7 @@ MC 每次后台刷新 Codex 历史都会为每个独立存储目录临时启动�
 
 ## Design Notes
 
-进程必须先纳入 Job 再执行。`Popen` 返回后绑定会与派生竞态，且 `Popen` 不保留主线程句柄以供恢复。用 `QueryInformationJobObject` 确认活跃成员归零，超时显式结束该 Job 后再查询。仅凭进程名或旧 PID 无法安全归属既有孤儿。
+进程必须先纳入 Job 再执行。`Popen` 返回后绑定会与派生竞态，且 `Popen` 不保留主线程句柄以供恢复。`PROC_THREAD_ATTRIBUTE_JOB_LIST` 在 `CreateProcessW` 中原子完成 Job 绑定，避免宿主在挂起创建和显式归属之间死亡时留下孤儿。用 `QueryInformationJobObject` 确认活跃成员归零，超时显式结束该 Job 后再查询。仅凭进程名或旧 PID 无法安全归属既有孤儿。
 
 ## Verification
 
@@ -90,3 +95,21 @@ MC 每次后台刷新 Codex 历史都会为每个独立存储目录临时启动�
 - 完整串行复验 152 项通过，2 项旧历史场景的远程发送返回 `409 tool_catalog_unavailable`。固定基线同样报错。单独矩阵复验 10 项全部通过，含两个 home 的 10 轮扫描和历史更新。真实共享 TUI 通过。
 - 隔离冻结候选验证了桌面历史导入和 worker 就绪、读取及关闭，观察到的 9 个 App Server 家族成员均退出。正式 BuildOnly 拒绝当前管理员令牌，候选以同一 spec 和参数直接构建。
 - 内置审查 `none`，本次未启动内置审查镜头。独立审查在后续按用户指定流程开展。
+
+
+### 审查修补结果
+
+- 三项缺陷均先在 `7842b801ca5522b89cd03fa015da2aa2134c1aa4` 红测复现。修补后 6 项定向验证通过，包括 Windows 当场拒绝无效创建 Job 并关闭资源，以及大帧实际阻塞时唤醒请求。
+- `codex_windows_process.py` 以创建属性原子绑定 Job。`codex_client.py` 限制 reader 发起替换，并保证清理自有 home 和传递关停异常。`tests/test_codex_app_server_process_windows.py` 补齐相应进程及故障注入回归。
+- 串行源码回归 156 项通过，包括真实 npm shim 两 home 十轮扫描、worker 和真实共享 TUI。根据上轮固定基线，两个 `409 tool_catalog_unavailable` 的历史远程发送用例本轮未选。
+- 同一 `zgwd.spec` 和 PyInstaller 参数重建隔离 onedir。`mc.exe` 再次导入两个 home 的历史并回收 6 个进程，`mc_worker.exe` 就绪、读取并关闭，所属 3 个进程全部退出。日常安装由原进程继续运行。
+- 审查问题来自独立 dog 的 `bmad-code-review`。本轮内部审查 `none`。`git diff --check` 通过。
+## 审查修补
+
+原始修复基线为 `d82cc6b06bdf57e12fa6c8d0d5584296c460cfc1`。本轮使用 oneshot 直接执行既定修补，涉及同一客户端和 Windows 启动器。
+
+- 在进程创建属性中同时指定 Job 和标准流句柄，消除创建到归属之间的窗口。用实际宿主在创建返回时被强杀验证，另覆盖创建属性失败和资源回收。
+- 拒绝 reader 进入启动或替换分支。验证 stdout 已断且 launcher 尚存活时，同步回调的请求失败，外部调用能重建并回收旧 Job。
+- 关停出错也要尝试删除该客户端拥有的临时 home，并将原异常交给调用者。验证持久 home 不受影响。
+- 让夹具在大帧只读首字节后停止读取，再执行关闭，证明关停前有真实管道写入。
+- 先红测，再复跑 Windows 进程矩阵、客户端、worker、真实两 home 十轮扫描和共享 TUI。基于新代码用同一 spec 构建并复验隔离 onedir 两入口。

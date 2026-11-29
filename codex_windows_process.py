@@ -68,7 +68,6 @@ if sys.platform == "win32":
          [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]),
         ("QueryInformationJobObject", wintypes.BOOL,
          [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p]),
-        ("AssignProcessToJobObject", wintypes.BOOL, [wintypes.HANDLE, wintypes.HANDLE]),
         ("TerminateJobObject", wintypes.BOOL, [wintypes.HANDLE, wintypes.UINT]),
         ("InitializeProcThreadAttributeList", wintypes.BOOL,
          [ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.c_size_t)]),
@@ -90,6 +89,7 @@ _JOB_BASIC_ACCOUNTING = 1
 _JOB_EXTENDED_LIMITS = 9
 _KILL_ON_JOB_CLOSE = 0x2000
 _PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x20002
+_PROC_THREAD_ATTRIBUTE_JOB_LIST = 0x2000D
 _CREATE_SUSPENDED = 0x4
 _CREATE_UNICODE_ENVIRONMENT = 0x400
 _EXTENDED_STARTUPINFO_PRESENT = 0x80000
@@ -103,21 +103,25 @@ def _checked(value):
     return value
 
 
-def _create_suspended(command, env, child_handles, creationflags, startupinfo, info):
+def _create_suspended(command, env, child_handles, job, creationflags, startupinfo, info):
     startup = _StartupInfoEx()
     startup.startup.cb = ctypes.sizeof(startup)
     startup.startup.dwFlags = getattr(startupinfo, "dwFlags", 0) | subprocess.STARTF_USESTDHANDLES
     startup.startup.wShowWindow = getattr(startupinfo, "wShowWindow", 0)
     startup.startup.hStdInput, startup.startup.hStdOutput, startup.startup.hStdError = child_handles
     size = ctypes.c_size_t()
-    _api.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(size))
+    _api.InitializeProcThreadAttributeList(None, 2, 0, ctypes.byref(size))
     attributes = ctypes.create_string_buffer(size.value)
-    _checked(_api.InitializeProcThreadAttributeList(attributes, 1, 0, ctypes.byref(size)))
+    _checked(_api.InitializeProcThreadAttributeList(attributes, 2, 0, ctypes.byref(size)))
     try:
         startup.attributes = ctypes.addressof(attributes)
         handles = (wintypes.HANDLE * 3)(*child_handles)
         _checked(_api.UpdateProcThreadAttribute(attributes, 0, _PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                                                 handles, ctypes.sizeof(handles), None, None))
+        # Bind during process creation so even abrupt host exit cannot leave an orphan.
+        jobs = (wintypes.HANDLE * 1)(job)
+        _checked(_api.UpdateProcThreadAttribute(attributes, 0, _PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                                                jobs, ctypes.sizeof(jobs), None, None))
         command_line = ctypes.create_unicode_buffer(subprocess.list2cmdline(command))
         environment = ctypes.create_unicode_buffer("\0".join(
             f"{key}={env[key]}" for key in sorted(env, key=str.upper)
@@ -143,10 +147,9 @@ def _wait_for_empty_job(job, deadline):
 
 
 def start_windows_process(command, *, env, creationflags=0, startupinfo=None):
-    """Attach the suspended launcher before its first instruction can spawn children."""
+    """Create the launcher inside its Job before resuming its primary thread."""
     job = _checked(_api.CreateJobObjectW(None, None))
     info = _ProcessInfo()
-    assigned = False
     descriptors = set()
     streams = []
     try:
@@ -165,26 +168,20 @@ def start_windows_process(command, *, env, creationflags=0, startupinfo=None):
             os.set_inheritable(child, True)
             child_fds.append(child)
 
-        _create_suspended(command, env, [msvcrt.get_osfhandle(fd) for fd in child_fds], creationflags, startupinfo, info)
+        _create_suspended(command, env, [msvcrt.get_osfhandle(fd) for fd in child_fds], job, creationflags,
+                          startupinfo, info)
         for fd in child_fds:
             os.close(fd)
             descriptors.remove(fd)
-        _checked(_api.AssignProcessToJobObject(job, info.process))
-        assigned = True
         if _api.ResumeThread(info.thread) == 0xFFFFFFFF:
             raise ctypes.WinError(ctypes.get_last_error())
         return WindowsCodexProcess(job, info, *streams)
     except BaseException:
         try:
             if info.process:
-                if assigned:
-                    _checked(_api.TerminateJobObject(job, 1))
-                    if not _wait_for_empty_job(job, time.monotonic() + _REAP_TIMEOUT_SECONDS):
-                        raise TimeoutError("Timed out reclaiming the failed Codex app-server job.")
-                else:
-                    _winapi.TerminateProcess(info.process, 1)
-                    if _winapi.WaitForSingleObject(info.process, _REAP_TIMEOUT_SECONDS * 1000) != _winapi.WAIT_OBJECT_0:
-                        raise TimeoutError("Timed out reclaiming the suspended Codex app-server launcher.")
+                _checked(_api.TerminateJobObject(job, 1))
+                if not _wait_for_empty_job(job, time.monotonic() + _REAP_TIMEOUT_SECONDS):
+                    raise TimeoutError("Timed out reclaiming the failed Codex app-server job.")
         finally:
             if info.process:
                 _winapi.CloseHandle(info.process)

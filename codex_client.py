@@ -695,22 +695,25 @@ class CodexAppServerClient:
         reader_proc = getattr(self._windows_reader, "proc", None)
         if reader_proc is not None and reader_proc is not self._proc:
             return
-        with self._lifecycle_lock:
-            if reader_proc is not None and reader_proc is not self._proc:
-                return
-            self._closed = True
-            try:
-                self._stop_process()
-            finally:
-                codex_home_dir = self._codex_home_dir
-                self._codex_home_dir = None
-                owns_codex_home_dir = bool(self._owns_codex_home_dir)
-                self._owns_codex_home_dir = False
-        if codex_home_dir is not None and owns_codex_home_dir:
-            try:
-                shutil.rmtree(codex_home_dir)
-            except Exception:
-                pass
+        owned_home = None
+        try:
+            with self._lifecycle_lock:
+                if reader_proc is not None and reader_proc is not self._proc:
+                    return
+                self._closed = True
+                try:
+                    self._stop_process()
+                finally:
+                    if self._owns_codex_home_dir:
+                        owned_home = self._codex_home_dir
+                    self._codex_home_dir = None
+                    self._owns_codex_home_dir = False
+        finally:
+            if owned_home is not None:
+                try:
+                    shutil.rmtree(owned_home)
+                except Exception:
+                    pass
 
     def _stop_process(self) -> None:
         if sys.platform == "win32":
@@ -1112,6 +1115,8 @@ class CodexAppServerClient:
             proc = self._proc
             start = proc is None or proc.poll() is not None or self._stdout_disconnected
             if start:
+                if reader_proc is not None:
+                    raise RuntimeError("Codex app-server stopped before the request could start.")
                 self._retire_process()
                 command = self._app_server_command()
                 if self._unload_idle_threads:
