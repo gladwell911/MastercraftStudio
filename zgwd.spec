@@ -14,6 +14,9 @@ nats_hiddenimports = collect_submodules("nats")
 chat_title_rules = Path("assets/chat_title_rules.json")
 if not chat_title_rules.is_file():
     raise FileNotFoundError(f"Required chat title rules not found: {chat_title_rules.resolve()}")
+startup_sound = Path("sound/start mc.wav")
+if not startup_sound.is_file() or startup_sound.stat().st_size == 0:
+    raise FileNotFoundError(f"Required MC startup sound not found: {startup_sound.resolve()}")
 
 
 a = Analysis(

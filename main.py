@@ -1,3 +1,22 @@
+import os
+import sys
+import winsound
+
+# Start the cue before loading wx and constructing the desktop window.
+if (
+    __name__ == "__main__"
+    and getattr(sys, "frozen", False)
+    and not {"--codex-worker", "--shared-terminal-start"}.intersection(sys.argv[1:])
+):
+    try:
+        winsound.PlaySound(
+            os.path.join(sys._MEIPASS, "sound", "start mc.wav"),
+            winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
+        )
+    except RuntimeError:
+        # An unavailable audio device should still allow the desktop to open.
+        pass
+
 import ctypes
 import copy
 import asyncio
@@ -6,7 +25,6 @@ import functools
 import hashlib
 import json
 import math
-import os
 import platform
 import re
 import socket
@@ -18,8 +36,6 @@ import threading
 import time
 import uuid
 import webbrowser
-import winsound
-import sys
 from dataclasses import dataclass
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor

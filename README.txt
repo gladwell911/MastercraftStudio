@@ -67,9 +67,13 @@ Codex 隔离 home 通过整目录 symlink/Junction 复用当前用户的 `.codex
 
 `package_mc.ps1` 默认在源码 `.dev/build/pyinstaller` 下完成临时构建和校验，再更新最终目录；保留包内 Codex 会话与 history、包外 history 和 OneDrive 数据，清理外链只移除链接节点。默认在最终产物校验后自动启动 MC 一次；传 `-BuildOnly` 则不启动，但仍会更新 `-DistPath` 下的 mc 目录。失败返回非零。不同聊天数据目录的安装副本可以并行运行，同目录仍共用单实例锁。
 
-以后需要实际打包时，先关闭安装版 MC 及其 worker，再在源码目录的普通非管理员 PowerShell 执行以下命令；默认更新 `D:\code\cx\mc` 并在成功后自动运行：
+日常打包时，双击源码根目录的 `package.exe`。它会以普通权限先构建和校验，再正常关闭 `D:\code\cx\mc` 中运行的旧版，替换程序后自动打开新版。
+
+也可以在源码目录的普通权限 PowerShell 中直接运行打包脚本：
 
     powershell -NoProfile -ExecutionPolicy Bypass -File .\package_mc.ps1
+
+修改启动器源码后，用 `powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build_package_launcher.ps1` 重新生成 `package.exe`。
 
 更新阶段失败可能留下部分程序文件，重新执行脚本完成更新；会话/history 保留，失败时不启动程序。默认不备份旧程序包。2026-10-16 实际构建仅用于独立 cz 副本，没有替换日常 cx。
 
