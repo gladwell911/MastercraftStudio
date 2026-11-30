@@ -20,7 +20,6 @@ class FileManagerMixin:
         self.detail_title_label.SetLabel("文件管理：")
         self.answer_list.Hide()
         self.execution_list.Hide()
-        self.extracted_file_list.Hide()
         self.file_manager_list.Show()
         self._refresh_file_manager_list()
         self.chat_root_panel.Layout()
@@ -688,7 +687,7 @@ class FileManagerMixin:
             dlg.Destroy()
         return self._copy_file_to_manager(path)
 
-    def _copy_file_to_manager(self, path, *, from_answer=False, send=False) -> bool:
+    def _copy_file_to_manager(self, path, *, send=False) -> bool:
         if getattr(self, "_closing", False):
             return False
         library = self.file_library
@@ -707,7 +706,7 @@ class FileManagerMixin:
                 if send:
                     self._prepare_file_offer(record, chat_id, selection)
                 else:
-                    self._call_after_if_alive(self._finish_file_manager_copy, record, path, from_answer, selection)
+                    self._call_after_if_alive(self._finish_file_manager_copy, record, selection)
             finally:
                 if prepared is not None:
                     prepared[0].unlink(missing_ok=True)
@@ -715,12 +714,9 @@ class FileManagerMixin:
         self._desktop_file_executor.submit(copy_file)
         return True
 
-    def _finish_file_manager_copy(self, record, path, from_answer, selection) -> None:
+    def _finish_file_manager_copy(self, record, selection) -> None:
         if getattr(self, "_closing", False):
             return
-        if (from_answer and self.extracted_file_list.HasFocus()
-                and Path(self._selected_extracted_file_path() or "") == path):
-            self._show_file_manager()
         selected_id = record.id if self.file_manager_list_model.selected_id() == selection else None
         self._refresh_file_manager_if_visible(selected_id=selected_id)
         self.SetStatusText(f"已添加文件：{record.name}")
@@ -757,29 +753,56 @@ class FileManagerMixin:
 
     def _extract_files_from_selected_answer(self) -> bool:
         paths = extract_windows_file_paths(self._selected_answer_source_text())
-        rows = [(path, Path(path).name or path) for path in paths]
-        self.detail_title_label.SetLabel("提取文件：")
-        self.answer_list.Hide()
-        self.execution_list.Hide()
-        self.file_manager_list.Hide()
-        self.extracted_file_list.Show()
-        changed = self.extracted_file_list_model.replace_visible_page(rows, selected_id=paths[0] if paths else None)
-        self.extracted_file_ids = list(self.extracted_file_list_model.visible_ids)
-        if changed:
-            self._request_listbox_repaint(self.extracted_file_list)
-        self.chat_root_panel.Layout()
-        if paths:
-            self.extracted_file_list.SetFocus()
-            return True
-        self.SetStatusText("当前内容未提取到文件路径")
-        return False
+        if not paths:
+            self.SetStatusText("当前内容未提取到文件路径")
+            return False
+        window = getattr(self, "_extracted_file_window", None)
+        if window is None:
+            window = self._extracted_file_window = wx.Frame(self, title="提取文件", size=(520, 360))
+            panel = wx.Panel(window)
+            self.extracted_file_list = wx.ListBox(panel, style=wx.LB_SINGLE)
+            self.extracted_file_list.SetName("提取文件")
+            layout = wx.BoxSizer(wx.VERTICAL)
+            layout.Add(self.extracted_file_list, 1, wx.EXPAND | wx.ALL, 10)
+            panel.SetSizer(layout)
+            window.Bind(wx.EVT_CLOSE, self._close_extracted_file_window)
+            window.Bind(wx.EVT_CHAR_HOOK, self._on_extracted_file_key_down)
+            self.extracted_file_list.Bind(wx.EVT_CONTEXT_MENU, self._on_extracted_file_context)
+            self.extracted_file_list.Bind(wx.EVT_LISTBOX_DCLICK, lambda _event: self._open_selected_extracted_file())
+        self._extracted_file_return_focus = wx.Window.FindFocus()
+        self.extracted_file_ids = paths
+        self.extracted_file_list.Set([Path(path).name or path for path in paths])
+        self.extracted_file_list.SetSelection(0)
+        window.Show()
+        window.Raise()
+        self.extracted_file_list.SetFocus()
+        return True
+
+    def _close_extracted_file_window(self, event=None) -> None:
+        if event is not None and not event.CanVeto():
+            event.Skip()
+            return
+        self._extracted_file_window.Hide()
+        if getattr(self, "_closing", False):
+            return
+        control = self._extracted_file_return_focus
+        if not control or not control.IsShownOnScreen():
+            control = self.answer_list
+        control.SetFocus()
 
     def _selected_extracted_file_path(self) -> str:
-        return self.extracted_file_list_model.selected_id()
+        selection = self.extracted_file_list.GetSelection()
+        return self.extracted_file_ids[selection] if selection != wx.NOT_FOUND else ""
+
+    def _open_selected_extracted_file(self) -> None:
+        path = self._selected_extracted_file_path()
+        if path and not self._open_path_with_default_app(path):
+            wx.MessageBox(self.GetStatusBar().GetStatusText(), "打开文件失败",
+                          wx.OK | wx.ICON_WARNING, self._extracted_file_window)
 
     def _add_selected_extracted_file_to_manager(self) -> bool:
         path = self._selected_extracted_file_path()
-        return bool(path) and self._copy_file_to_manager(Path(path), from_answer=True)
+        return bool(path) and self._copy_file_to_manager(Path(path))
 
     def _send_selected_extracted_file_to_phone(self) -> bool:
         path = self._selected_extracted_file_path()
@@ -791,16 +814,23 @@ class FileManagerMixin:
         send_id = wx.NewIdRef()
         menu.Append(int(add_id), "添加到文件管理")
         menu.Append(int(send_id), "发送到手机")
-        self.Bind(wx.EVT_MENU, lambda _evt: self._add_selected_extracted_file_to_manager(), id=int(add_id))
-        self.Bind(wx.EVT_MENU, lambda _evt: self._send_selected_extracted_file_to_phone(), id=int(send_id))
-        self.PopupMenu(menu)
+        menu.Bind(wx.EVT_MENU, lambda _evt: self._add_selected_extracted_file_to_manager(), id=int(add_id))
+        menu.Bind(wx.EVT_MENU, lambda _evt: self._send_selected_extracted_file_to_phone(), id=int(send_id))
+        self.extracted_file_list.PopupMenu(menu)
         menu.Destroy()
 
     def _on_extracted_file_context(self, _event) -> None:
         self._show_extracted_file_menu()
 
     def _on_extracted_file_key_down(self, event) -> None:
-        if self._is_context_menu_key(event.GetKeyCode()):
+        key = event.GetKeyCode()
+        if key == wx.WXK_ESCAPE:
+            self._close_extracted_file_window()
+            return
+        if key in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+            self._open_selected_extracted_file()
+            return
+        if self._is_context_menu_key(key):
             self._show_extracted_file_menu()
             return
         event.Skip()

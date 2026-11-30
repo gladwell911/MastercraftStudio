@@ -5,7 +5,7 @@ import sqlite3
 import uuid
 import wx
 from agy_acp import AGY_MODEL_ID, AgyError
-from chat_client import is_openrouter_claude_model, read_openrouter_claude_attachments
+from chat_client import AttachmentReadError, is_openrouter_claude_model, read_openrouter_claude_attachments
 from chat_store import ChatStore
 from claudecode_client import DEFAULT_CLAUDECODE_MODEL, is_claudecode_model
 from codex_client import is_codex_model, normalize_codex_service_tier
@@ -1236,7 +1236,7 @@ class ChatRequestsMixin:
         token = object()
         self._attachment_preflight = token
 
-        def finish(files, prepared, error):
+        def finish(files, prepared, error, rejected_paths=()):
             try:
                 if self._attachment_preflight is not token:
                     return
@@ -1254,6 +1254,12 @@ class ChatRequestsMixin:
                     )
                     if ok:
                         return
+                if rejected_paths:
+                    retained = [item for item in attachments if str(item.get("path", "")).strip() not in rejected_paths]
+                    self._pending_input_attachments = []
+                    self.input_edit.SetValue(self._strip_attachment_markers(expected_draft))
+                    self._queue_input_attachments(retained)
+                    error = f"{error}\n\n已从待发送附件中移除失败的文件。修复后可重新选择，有效附件保留。"
                 if error:
                     wx.MessageBox(error, "附件发送失败", wx.OK | wx.ICON_WARNING)
             finally:
@@ -1265,9 +1271,16 @@ class ChatRequestsMixin:
                 files, failed = self._normalize_outgoing_attachments(attachments)
                 if failed:
                     names = "、".join(item["name"] for item in failed)
-                    raise ValueError(f"以下附件无法读取，请移除或修复后重试：{names}")
+                    self._call_after_if_alive(
+                        finish, [], None, f"以下附件无法读取：{names}",
+                        {item["path"] for item in failed} if agy_context is None else (),
+                    )
+                    return
                 prepared = (self._prepare_agy_attachments(agy_context, files) if agy_context is not None
                             else read_openrouter_claude_attachments(model, files))
+            except AttachmentReadError as exc:
+                self._call_after_if_alive(finish, [], None, str(exc), exc.failed_paths)
+                return
             except Exception as exc:
                 self._call_after_if_alive(finish, [], None, str(exc) or "无法读取附件")
                 return

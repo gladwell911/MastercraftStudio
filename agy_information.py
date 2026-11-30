@@ -44,7 +44,8 @@ def _agy_session_measurements(chat: dict, turns: list[dict]) -> tuple:
         owned = turn.get("agy_usage_owner") == owner
         if owned and turn.get("agy_context_tokens") is not None:
             context = turn["agy_context_tokens"]
-        if turn.get("request_status") in {"pending", "running", "queued"} or turn.get("assistant_only"):
+        if (turn.get("request_status") in {"pending", "running", "queued"}
+                or turn.get("assistant_only") or turn.get("agy_followup_parent")):
             continue
         key = turn.get("agy_native_turn_id") or turn.get("_provider_request_id") or index
         usage = turn.get("agy_prompt_usage") if owned else None
@@ -84,7 +85,11 @@ def _cache_hit_text(hits, input_tokens):
     counts = cache_token_counts(input_tokens, hits)
     if counts and input_tokens > 0:
         return f"{format_cache_hit(counts)}（{hits} token）"
-    return f"{hits} token" if hits is not None else "暂不可用"
+    if hits is None:
+        return "暂不可用"
+    reason = "缺少输入 token 数" if input_tokens is None else (
+        "输入 token 数为零" if input_tokens == 0 else "输入与命中 token 数不一致")
+    return f"{hits} token（命中率暂不可用：{reason}）"
 
 
 def _agy_total_cache_hit(settled):
@@ -92,13 +97,19 @@ def _agy_total_cache_hit(settled):
     known = [hit for hit in hits if hit is not None]
     if not known:
         return "暂不可用"
-    inputs = [_usage_count(usage, "inputTokens") for usage, _ in settled]
-    total_hit = sum(known)
-    complete = (not any(partial for _, partial in settled)
-                and all(cache_token_counts(value, hit) for value, hit in zip(inputs, hits)))
-    if not complete:
-        return _total_text(f"{total_hit} token", False)
-    return _cache_hit_text(total_hit, sum(inputs))
+    covered = []
+    for usage, partial in settled:
+        denominator = _usage_count(usage, "inputTokens")
+        numerator = _usage_count(usage, "cachedReadTokens")
+        if not partial and denominator and cache_token_counts(denominator, numerator):
+            covered.append((denominator, numerator))
+    if not covered:
+        return f"已记录 {sum(known)} token（命中率暂不可用：缺少完整的正数输入及命中统计）"
+    denominators, numerators = zip(*covered)
+    rate = _cache_hit_text(sum(numerators), sum(denominators))
+    coverage = f"{len(covered)}/{len(settled)} 个回合"
+    recorded_hits = f"，全部已记录命中 {sum(known)} token" if len(covered) < len(settled) else ""
+    return f"{rate}，覆盖 {coverage}{recorded_hits}"
 
 
 def agy_session_rows(chat: dict, turns: list[dict]) -> list[str]:

@@ -9,6 +9,7 @@ import time
 from agy_acp import (
     AGY_MODEL_ID, AgyAcpClient, AgyError, agy_session_is_busy, normalize_agy_workspace, validate_workspace,
 )
+from agy_execution import AgyPublicOutput, agy_message_phase
 from native_history import NativeDeletionRejected, NativeSessionIdentity, NativeSessionSnapshot
 
 
@@ -125,7 +126,8 @@ class _AgyReplay:
         self.tools = {}
         self.turn = None
         self.questions = []
-        self.answers = []
+        self.followups = {}
+        self.output = AgyPublicOutput()
         self.thoughts = []
 
     def update(self, event: dict) -> None:
@@ -137,19 +139,35 @@ class _AgyReplay:
         message_id = event.get("messageId")
         if kind == "user_message_chunk" and isinstance(text, str):
             previous = self.turn.get("provider_user_message_id") if self.turn else ""
-            if self.turn is None or self.answers or self.tools or self.thoughts or (previous and message_id and previous != message_id):
+            turn_id = event.get("turnId")
+            same_native_turn = self.turn and isinstance(turn_id, str) and turn_id and (
+                turn_id == self.turn.get("agy_native_turn_id")
+            )
+            if same_native_turn and previous and isinstance(message_id, str) and message_id and message_id != previous:
+                followup = self.followups.setdefault(message_id, {
+                    "model": AGY_MODEL_ID, "provider": "agy", "session_id": self.session_id,
+                    "provider_user_message_id": message_id, "agy_followup_parent": turn_id,
+                    "native_history": True, "request_status": "done", "suppress_empty_answer_row": True,
+                    "question": "",
+                })
+                followup["question"] += text
+                if timestamp := _timestamp(event.get("timestamp")):
+                    followup.setdefault("created_at", timestamp)
+                return
+            if self.turn is None or (not same_native_turn and (
+                    self.output.raw or self.tools or self.thoughts or (previous and message_id and previous != message_id))):
                 self._finish_turn(next_turn_id=event.get("turnId"))
                 self._start_turn(event)
+            if not previous and same_native_turn and isinstance(message_id, str) and message_id:
+                self.turn["provider_user_message_id"] = message_id
             self.questions.append(text)
         elif kind in ("agent_message_chunk", "agent_thought_chunk") and isinstance(text, str):
             if self.turn is None:
                 self._start_turn(event)
             if kind == "agent_message_chunk":
-                self.answers.append(text)
-                if isinstance(message_id, str):
-                    self.turn["provider_message_id"] = message_id
+                self.output.record(event, text)
                 answer_at = _timestamp(event.get("timestamp"))
-                if answer_at:
+                if answer_at and agy_message_phase(event) != "commentary":
                     self.turn["answer_at"] = answer_at
             else:
                 self.thoughts.append(text)
@@ -177,9 +195,11 @@ class _AgyReplay:
     def _finish_turn(self, *, next_turn_id=None):
         if self.turn is None:
             return
-        self.turn.update(question="".join(self.questions), answer_md="".join(self.answers),
+        self.turn.update(question="".join(self.questions), answer_md=self.output.answer(),
                          request_status="done",
                          assistant_only=not bool(self.questions))
+        if message_id := self.output.answer_message_id():
+            self.turn["provider_message_id"] = message_id
         # A later distinct turn establishes ordering, without proving the
         # outcome of an earlier prompt whose ACP response was lost.
         turn_id = self.turn.get("agy_native_turn_id")
@@ -187,9 +207,10 @@ class _AgyReplay:
             self.turn["agy_replay_followed"] = True
         index = len(self.turns)
         self.turns.append(self.turn)
+        self.turns.extend(self.followups.values())
         if self.thoughts:
             self.steps.append({
-                "turn_idx": index, "raw_kind": "thinking", "display_kind": "thinking",
+                "provider": "agy", "turn_idx": index, "raw_kind": "thinking", "display_kind": "thinking",
                 "step_id": f"agy-history-thought-{index}",
                 "list_text": "思考", "detail_text": "".join(self.thoughts),
             })
@@ -209,20 +230,21 @@ class _AgyReplay:
                         details.append(str(entry["content"].get("text") or ""))
             title = str(event.get("title") or tool_id)
             self.steps.append({
-                "turn_idx": index, "raw_kind": "tool", "display_kind": "tool",
+                "provider": "agy", "turn_idx": index, "raw_kind": "tool", "display_kind": "tool",
                 "step_id": f"agy-history-tool-{index}-{tool_id}", "list_text": title,
                 "item_id": f"tool:{tool_id}",
                 "detail_text": "\n".join(details) or title, "status": str(event.get("status") or ""),
             })
         self.turn = None
         self.questions.clear()
-        self.answers.clear()
+        self.followups.clear()
+        self.output = AgyPublicOutput()
         self.thoughts.clear()
         self.tools.clear()
 
     def completed_history(self):
         # The final user-only or still-running tool block offers no settled answer.
-        if self.answers and all(tool.get("status") in ("completed", "failed")
+        if self.output.answer() and all(tool.get("status") in ("completed", "failed")
                                 for tool in self.tools.values()):
             self._finish_turn()
         return self.turns, self.steps

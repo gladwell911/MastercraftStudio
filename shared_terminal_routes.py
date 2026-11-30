@@ -7,6 +7,7 @@ from functools import partial
 
 from agy_acp import AGY_MODEL_ID
 from codex_client import is_codex_model
+from execution_projection import should_show_execution_step
 from kimi_server_client import is_kimi_model
 from shared_terminal_command import MAX_PROMPT_LENGTH
 
@@ -77,8 +78,11 @@ def dispatch_terminal(frame, operation: str, payload: dict) -> tuple[int, dict]:
                 alias_answer = _read_alias(frame.chat_store, owner, scope.turns, alias)
             if frame.chat_store is not None:
                 _, rows = frame.chat_store.load_recent_execution_steps(
-                    owner, turn_idx=index, limit=50, include_total=False, visible_only=True,
+                    owner, turn_idx=index, limit=50, include_total=False, visible_only=provider != "agy",
                 )
+                if provider == "agy":
+                    rows = [row for row in rows if should_show_execution_step(row)
+                            or (not row.get("private_reasoning") and row.get("display_kind") == "tool")]
         status, result = frame._run_remote_ui_route(
             lambda: _settle_ui(frame, resolve, scope, owner, operation, payload.get("provider"),
                                client_id, existing, alias_answer, text, prepared_chat))

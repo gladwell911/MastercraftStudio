@@ -53,6 +53,29 @@ def test_local_ready_precedes_connection_and_early_stop_preserves_all_pcm(contro
     assert sum(data.startswith(b'RIFF') for _, data in rig.packets) == 1
 
 
+def test_normal_stop_waits_for_valid_final_after_device_cleanup_budget(controller, rig, monkeypatch):
+    c, seen = controller
+    monkeypatch.setattr(c, 'CLEANUP_TIMEOUT', .4)
+    monkeypatch.setattr(RealtimeAsrClient, 'FINAL_TIMEOUT', .8)
+    rig.connect.set()
+    rig.final_gate.clear()
+    try:
+        c.start_recording()
+        wait_until(lambda: c.state == 'recording' and bool(rig.sockets))
+        c.stop_and_transcribe()
+        session = c._session
+        wait_until(lambda: session.audio_done.is_set() and session.client.terminal_sent)
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(.45), c._asr_loop).result(1)
+        assert c.state == 'finishing' and not seen['errors']
+    finally:
+        rig.final_gate.set()
+    wait_until(lambda: bool(seen['results']))
+    assert seen['results'] == [(rig.text, MODE_DIRECT)]
+    assert not seen['errors']
+    assert sum(sequence < 0 for sequence, _ in rig.packets) == 1
+    rig.assert_closed()
+
+
 def test_double_ctrl_recording_limit_transcribes_once_without_another_keypress(controller, rig, monkeypatch):
     c, seen = controller
     monkeypatch.setattr(c, 'MAX_RECORDING_SECONDS', .06, raising=False)

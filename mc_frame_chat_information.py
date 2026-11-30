@@ -210,7 +210,6 @@ class ChatInformationMixin:
         if is_codex_model(model):
             owner_id = str(chat.get("codex_account_id") or "").strip()
             if str(chat.get("codex_chat_information_account_owner") or "").strip() == owner_id:
-                rows.append(str(chat.get("codex_account_label") or "Codex 账号：未查询"))
                 status = chat.get("codex_weekly_quota_status")
                 quota = chat.get("codex_weekly_quota")
                 if status is not None:
@@ -220,7 +219,7 @@ class ChatInformationMixin:
                 else:
                     rows.append("Codex 周额度：暂不可用")
             else:
-                rows.extend(["Codex 账号：未查询", "Codex 周额度：暂不可用"])
+                rows.append("Codex 周额度：暂不可用")
         else:
             owner_matches = chat.get("kimi_quota_owner") == chat.get("kimi_verified_account_id")
             quota = chat.get("kimi_quota_payload") if owner_matches else None

@@ -1424,6 +1424,7 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
                 return all(existing.get(key) == value for key, value in terminal.items())
             settled = dict(turn, **existing)
             settled.update(terminal)
+            settled.pop("agy_partial_answer_md", None)
             self._write_turn_conn(conn, chat_id, index, settled)
             return True
 

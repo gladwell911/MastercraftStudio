@@ -1,4 +1,5 @@
 import wx
+import main
 
 
 def _set_answer_with_file(frame, text):
@@ -36,12 +37,30 @@ def test_extract_selected_answer_files_renders_file_names(frame):
     assert frame.extracted_file_list.GetString(1) == "report final.pdf"
 
 
+def test_extracted_window_keyboard_opens_file_and_returns_focus(frame, monkeypatch, tmp_path, wait_for_wx):
+    source = tmp_path / "file.txt"
+    source.write_text("content", encoding="utf-8")
+    frame.Show()
+    _set_answer_with_file(frame, str(source))
+    frame.answer_list.SetFocus()
+    opened = []
+    monkeypatch.setattr(main.os, "startfile", opened.append)
+    assert frame._extract_files_from_selected_answer()
+    assert frame.answer_list.IsShown()
+    wait_for_wx(frame.extracted_file_list.HasFocus, "extracted file list focus")
+    for key in (wx.WXK_RETURN, wx.WXK_ESCAPE):
+        frame._on_extracted_file_key_down(type("KeyEvent", (), {"GetKeyCode": lambda _self: key})())
+    assert opened == [str(source)]
+    assert not frame._extracted_file_window.IsShown()
+    wait_for_wx(frame.answer_list.HasFocus, "original answer list focus")
+
+
 def test_extracted_file_menu_contains_add_and_send(frame, monkeypatch):
     _set_answer_with_file(frame, "见 d:\\123.txt")
     frame._extract_files_from_selected_answer()
     captured = {"items": []}
     monkeypatch.setattr(
-        frame,
+        frame.extracted_file_list,
         "PopupMenu",
         lambda menu: captured.__setitem__(
             "items",
@@ -57,17 +76,22 @@ def test_extracted_file_menu_contains_add_and_send(frame, monkeypatch):
 def test_add_selected_extracted_file_to_manager(frame, tmp_path, monkeypatch, wait_for_wx):
     source = tmp_path / "123.txt"
     source.write_text("payload", encoding="utf-8")
+    frame.Show()
     _set_answer_with_file(frame, str(source))
+    frame.answer_list.SetFocus()
     monkeypatch.setattr(frame.file_library, "storage_dir", tmp_path / "storage")
     frame._extract_files_from_selected_answer()
     frame.extracted_file_list.SetSelection(0)
 
     assert frame._add_selected_extracted_file_to_manager() is True
 
-    wait_for_wx(lambda: bool(frame.file_library.list_records()), "added file")
+    wait_for_wx(lambda: "已添加文件" in frame.GetStatusBar().GetStatusText(), "added file")
     records = frame.file_library.list_records()
     assert len(records) == 1
     assert records[0].name == "123.txt"
+    assert frame.answer_list.IsShownOnScreen()
+    frame._on_extracted_file_key_down(type("KeyEvent", (), {"GetKeyCode": lambda _self: wx.WXK_ESCAPE})())
+    wait_for_wx(frame.answer_list.HasFocus, "answer list focus after adding extracted file")
 
 
 def test_send_selected_extracted_file_to_phone_publishes_offer(frame, tmp_path, monkeypatch, wait_for_wx):

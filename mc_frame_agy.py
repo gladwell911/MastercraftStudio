@@ -15,7 +15,7 @@ from agy_acp import (
     AGY_MODEL_ID, AgyAcpClient, AgyError, AgyResultUnknown, find_agy_executable,
     read_prompt_attachments, selected_options, validate_workspace,
 )
-from agy_execution import AgyExecution, interaction_questions, interaction_result
+from agy_execution import AgyExecution, AgyPublicOutput, agy_message_phase, interaction_questions, interaction_result
 from agy_information import agy_context_tokens, agy_usage_owner
 from mc_frame_settings import REQUESTING_TEXT
 from mc_frame_tool_settings import EFFORT_NAMES, TOOLS, tool_for_route, tool_settings_fallback_notice
@@ -52,11 +52,19 @@ def _agy_update_ids(update):
     }:
         ids["agy_native_turn_id"] = turn_id
     if isinstance(message_id, str) and message_id:
-        if kind == "user_message_chunk":
+        if kind == "user_message_chunk" and not update.get("agy_steer_request_id"):
             ids["provider_user_message_id"] = message_id
-        elif kind == "agent_message_chunk":
+        elif kind == "agent_message_chunk" and agy_message_phase(update) != "commentary":
             ids["agy_observed_message_id"] = message_id
     return ids
+
+
+def _merge_agy_update_ids(known, observed):
+    for key, identity in observed.items():
+        if key == "agy_observed_message_id":
+            known[key] = identity
+        else:
+            known.setdefault(key, identity)
 
 
 def _agy_terminal_values(native_ids, answer, reason, pair_id, statistics):
@@ -65,13 +73,28 @@ def _agy_terminal_values(native_ids, answer, reason, pair_id, statistics):
     terminal = dict(native_ids, agy_native_terminal_reason=reason, terminal_notification_pair=pair_id,
                     request_status="cancelled" if cancelled else "done",
                     request_error=error, request_recovered_after_restart=False,
-                    answer_md=error if cancelled else (answer if answer.strip() else "未返回任何内容。"))
+                    answer_md="" if cancelled else (answer if answer.strip() else "未返回任何内容。"))
+    if cancelled:
+        terminal["suppress_empty_answer_row"] = True
     terminal.update(statistics)
     if not cancelled:
         terminal["answer_at"] = time.time()
         if native_ids.get("agy_observed_message_id"):
             terminal["provider_message_id"] = native_ids["agy_observed_message_id"]
     return terminal
+
+
+@dataclass
+class AgySteer:
+    text: str
+    expected: str
+    send_id: str
+    action_id: str
+    local: bool
+    created_at: float
+    order: int
+    status: str = "pending"
+    message_id: str = ""
 
 
 @dataclass
@@ -86,8 +109,10 @@ class AgyRun:
     prompt: object = None
     worker: threading.Thread | None = None
     execution: AgyExecution = field(default_factory=AgyExecution)
+    public_progress: AgyPublicOutput = field(default_factory=AgyPublicOutput)
     interactions: dict = field(default_factory=dict)
     accepted_actions: dict = field(default_factory=dict)
+    pending_steers: dict[int, AgySteer] = field(default_factory=dict)
     dialog: wx.Dialog | None = None
     terminal_rejected: bool = False
     saved_chat: dict | None = None
@@ -241,20 +266,20 @@ class AgySessionsMixin:
         saved = settled_turn = None
         staged = False
         error = ""
-        answer = []
+        answer = AgyPublicOutput()
         ids = {}
         context = None
         pair_id = self._read_pair_id()
 
         def update(event):
             nonlocal context
-            ids.update(_agy_update_ids(event))
+            _merge_agy_update_ids(ids, _agy_update_ids(event))
             if event.get("sessionUpdate") == "usage_update":
                 context = agy_context_tokens(event) or context
             elif event.get("sessionUpdate") == "agent_message_chunk":
                 content = event.get("content")
                 if isinstance(content, dict) and isinstance(content.get("text"), str):
-                    answer.append(content["text"])
+                    answer.record(event, content["text"])
 
         try:
             cwd, turn["agy_handoff_prompt"] = self._read_agy_handoff_source(pending, source, turn["question"])
@@ -299,6 +324,7 @@ class AgySessionsMixin:
             if pending.cancel.is_set() or getattr(self, "_closing", False):
                 raise AgyError("已取消 AGY 接续，原草稿和附件已保留。")
             native_prompt = client.begin_prompt(turn["agy_handoff_prompt"], update, interact, attachments=blocks)
+            self._call_after_if_alive(self._play_agy_handoff_send_sound, pending)
             with interaction_lock:
                 run.prompt = native_prompt
                 for args in early_interactions:
@@ -316,14 +342,16 @@ class AgySessionsMixin:
                 raise AgyError("AGY 首次提问已取消或被拒绝，原草稿和附件已保留。")
             if reason != "end_turn":
                 raise AgyResultUnknown(f"{HANDOFF_UNKNOWN} 原生结束原因：{reason}")
+            if message_id := answer.answer_message_id():
+                ids["agy_observed_message_id"] = message_id
             statistics = {"agy_usage_owner": agy_usage_owner(chat), "agy_prompt_usage": run.prompt.usage,
                           "agy_usage_partial": False}
             if context is not None:
                 statistics["agy_context_tokens"] = context
-            turn.update(_agy_terminal_values(ids, "".join(answer), reason, pair_id, statistics))
+            turn.update(_agy_terminal_values(ids, answer.answer(), reason, pair_id, statistics))
             saved, settled_turn = chat, turn
         except AgyResultUnknown as exc:
-            unknown_turn.update(ids, agy_partial_answer_md="".join(answer))
+            unknown_turn.update(ids, agy_partial_answer_md="".join(answer.raw))
             error = f"{HANDOFF_UNKNOWN} {exc}" if str(exc) != HANDOFF_UNKNOWN else HANDOFF_UNKNOWN
             unknown_chat.update(native_history_status=error)
             saved, settled_turn = unknown_chat, unknown_turn
@@ -379,8 +407,15 @@ class AgySessionsMixin:
             self._invalidate_remote_state_cache()
             self._refresh_chat_information(self._find_archived_chat(chat_id))
             self._push_remote_history_changed(chat_id)
-            self._play_send_sound()
+            if client is not None:
+                self._queue_remote_final(chat_id, 0)
+                self._defer_chat_state_save()
+                self._play_finish_sound()
         self.SetStatusText(error or "已完成 AGY 接续")
+
+    def _play_agy_handoff_send_sound(self, pending):
+        if self._agy_handoff is pending:
+            self._play_send_sound()
 
     def _receive_agy_handoff_interaction(self, pending, run, interaction_id, method, params):
         if self._agy_handoff is not pending or not run.client.interaction_active(run.prompt, interaction_id):
@@ -740,7 +775,7 @@ class AgySessionsMixin:
         context = None
         usage_owner = agy_usage_owner(chat)
         client = self._agy_clients.get(chat_id)
-        full = []
+        output = AgyPublicOutput()
         batch = []
         lock = threading.Lock()
         timer = None
@@ -771,14 +806,14 @@ class AgySessionsMixin:
                 context = agy_context_tokens(update) or context
             native_ids = _agy_update_ids(update)
             if native_ids:
-                observed_ids.update(native_ids)
+                _merge_agy_update_ids(observed_ids, native_ids)
                 enqueue("native_ids", native_ids)
             if kind == "agent_message_chunk":
                 content = update.get("content") or {}
                 text = content.get("text") if isinstance(content, dict) else None
                 if isinstance(text, str) and text:
-                    full.append(text)
-                    enqueue("delta", text)
+                    output.record(update, text)
+                    enqueue("delta", (update, text))
             else:
                 enqueue("update", update)
 
@@ -854,9 +889,15 @@ class AgySessionsMixin:
                     )
                     if reason == "end_turn":
                         current_turns[turn_idx]["answer_at"] = terminal["answer_at"]
+                        if message_id := terminal.get("provider_message_id"):
+                            current_turns[turn_idx]["provider_message_id"] = message_id
                     else:
-                        current_turns[turn_idx].update(request_status="cancelled", request_error=terminal["request_error"])
+                        current_turns[turn_idx].update(
+                            request_status="cancelled", request_error=terminal["request_error"],
+                            suppress_empty_answer_row=True,
+                        )
                         error = terminal["request_error"]
+                    current_turns[turn_idx].pop("agy_partial_answer_md", None)
                 elif reason != "end_turn" and not error:
                     error = f"AGY 回合已结束：{reason or '缺少终态'}"
                 turn = current_turns[turn_idx]
@@ -867,13 +908,15 @@ class AgySessionsMixin:
                 elif reason and run.prompt is not None:
                     turn.update(agy_usage_owner=usage_owner, agy_prompt_usage=run.prompt.usage,
                                 agy_usage_partial=run.prompt.request_count > 1)
-                if not error and reason == "end_turn" and turn.get("agy_observed_message_id"):
-                    turn["provider_message_id"] = turn["agy_observed_message_id"]
                 if result_unknown:
-                    if not reason and answer.strip():
+                    if reason:
+                        turn.pop("agy_partial_answer_md", None)
+                    elif answer.strip():
                         turn["agy_partial_answer_md"] = answer
                     current_chat["native_history_status"] = error
                     current_chat["native_unresolved_turn"] = {"index": turn_idx, "message": error}
+                if error and reason != "cancelled":
+                    self._append_agy_step(chat_id, run, "outcome-error", "error", error, error)
                 self._invalidate_agy_usage_summary(chat_id)
                 self._invalidate_remote_state_cache()
                 self._on_done(turn_idx, answer, error, model, "", chat_id, result_unknown=result_unknown)
@@ -881,7 +924,7 @@ class AgySessionsMixin:
                 if error and self._visible_clear_owner() == chat_id:
                     self.SetStatusText(error)
         def work():
-            nonlocal durable_scope, usage_owner
+            nonlocal durable_scope, usage_owner, timer
             active_client = prepared_attachments.client if prepared_attachments is not None else client
             reason = error = ""
             result_unknown = False
@@ -950,13 +993,16 @@ class AgySessionsMixin:
                     )
                 reason = run.prompt.wait()
                 if reason in ("end_turn", "cancelled") and not run.retired.is_set():
+                    observed_ids.pop("agy_observed_message_id", None)
+                    if message_id := output.answer_message_id():
+                        observed_ids["agy_observed_message_id"] = message_id
                     statistics = {"agy_usage_owner": usage_owner, "agy_prompt_usage": run.prompt.usage,
                                   "agy_usage_partial": run.prompt.request_count > 1}
                     if context is not None:
                         statistics["agy_context_tokens"] = context
                     terminal = self._commit_agy_terminal(
                         store, chat_id, run, durable_scope, revision,
-                        submitted_turn, observed_ids, "".join(full), reason, pair_id, statistics,
+                        submitted_turn, observed_ids, output.answer(), reason, pair_id, statistics,
                     )
             except (AgyError, OSError, subprocess.SubprocessError) as exc:
                 result_unknown = isinstance(exc, AgyResultUnknown)
@@ -976,11 +1022,14 @@ class AgySessionsMixin:
                              else "AGY 已取消，但本地保存未确认。")
                     result_unknown = True
                 with lock:
-                    pending_timer = timer
-                if pending_timer is not None:
-                    pending_timer.cancel()
-                flush()
-                if not self._call_after_if_alive(finish, active_client, "".join(full), reason, error,
+                    if timer is not None:
+                        timer.cancel()
+                        timer = None
+                    batch.append(("flush_public_progress", None))
+                    self._call_after_if_alive(self._deliver_agy_events, chat_id, run, tuple(batch))
+                    batch.clear()
+                answer = "".join(output.raw) if result_unknown else output.answer()
+                if not self._call_after_if_alive(finish, active_client, answer, reason, error,
                                                 result_unknown, terminal, claim_error):
                     if active_client is not None:
                         active_client.close()
@@ -1043,22 +1092,40 @@ class AgySessionsMixin:
         chat, turns, _ = self._chat_target_for_request(chat_id)
         if self._agy_run_for_chat(chat) is not run:
             return
-        delta = "".join(value for kind, value in batch if kind == "delta")
         steps = {}
-        native_ids = {}
+        turn = turns[run.turn_idx]
+        native_ids = {field: turn[field] for field in (
+            "agy_native_turn_id", "provider_user_message_id", "agy_observed_message_id",
+        ) if turn.get(field)}
+        raw_chunks = []
         context = None
         for kind, value in batch:
             if kind == "interaction":
                 self._receive_agy_interaction(chat_id, run, *value)
             elif kind == "native_ids":
-                native_ids.update(value)
+                _merge_agy_update_ids(native_ids, value)
+            elif kind in {"delta", "flush_public_progress"}:
+                if kind == "delta":
+                    raw_chunks.append(value[1])
+                public_steps = (run.public_progress.progress(*value) if kind == "delta"
+                                else run.public_progress.flush_progress())
+                for step in public_steps:
+                    steps[step[0]] = step
+                if kind == "flush_public_progress":
+                    self._publish_accepted_agy_steers(chat_id, run, finish=True)
             elif kind == "update":
                 if value.get("sessionUpdate") == "usage_update":
                     context = agy_context_tokens(value) or context
+                if value.get("sessionUpdate") in {"steer_accepted", "steer_error"}:
+                    if steer := run.pending_steers.get(value.get("requestId")):
+                        steer.status = "accepted" if value["sessionUpdate"] == "steer_accepted" else "rejected"
+                        steer.message_id = str(value.get("messageId") or "")
+                        self._publish_accepted_agy_steers(chat_id, run)
                 if step := run.execution.step(value):
                     steps[step[0]] = step
-        turn = turns[run.turn_idx]
         changes = dict(native_ids)
+        if raw_chunks:
+            changes["agy_partial_answer_md"] = str(turn.get("agy_partial_answer_md") or "") + "".join(raw_chunks)
         if context is not None:
             changes.update(agy_usage_owner=agy_usage_owner(chat), agy_context_tokens=context)
         if any(turn.get(key) != value for key, value in changes.items()):
@@ -1069,8 +1136,6 @@ class AgySessionsMixin:
                 self._refresh_chat_information(chat)
         for step in steps.values():
             self._append_agy_step(chat_id, run, *step)
-        if delta:
-            self._deliver_agy_delta(chat_id, run.turn_idx, delta)
 
     def _append_agy_step(self, chat_id, run, item_id, kind, label, details):
         self._append_execution_entry_to_chat(chat_id, {
@@ -1082,6 +1147,13 @@ class AgySessionsMixin:
     def _handle_agy_control(self, chat, text, *, expected="", send_id="", local=False):
         run = self._agy_run_for_chat(chat)
         chat_id = chat["id"]
+        _, turns, current = self._chat_target_for_request(chat_id)
+        if send_id:
+            previous = next((turn for turn in reversed(turns)
+                             if turn.get("agy_followup_parent") and turn.get("client_send_id") == send_id), None)
+            if previous is not None:
+                same = previous.get("agy_expected_action_id") == expected and previous.get("question") == text
+                return (True, "") if same else (False, "此 AGY 提交标识已经使用。")
         if not run:
             if expected or text in {"/stop", "/reply"}:
                 return False, "此 AGY 回合已结束或已更换。"
@@ -1093,8 +1165,9 @@ class AgySessionsMixin:
             self._show_agy_interaction(chat_id, pending)
             return True, ""
         if send_id and send_id in run.accepted_actions:
-            return ((True, "") if run.accepted_actions[send_id] == (expected, text)
-                    else (False, "此 AGY 提交标识已经使用。"))
+            previous_expected, previous_text, result = run.accepted_actions[send_id]
+            return result if (previous_expected, previous_text) == (expected, text) else (
+                False, "此 AGY 提交标识已经使用。")
         if not local and expected != run.action_id:
             return False, "此 AGY 回合已结束或已更换，请刷新后重试。"
         if run.client is None:
@@ -1107,15 +1180,54 @@ class AgySessionsMixin:
             return False, f"AGY 操作结果未知：{exc}"
         if not accepted:
             return False, "此 AGY 回合已结束、正在停止或已更换。"
+        receipt = (True, "已请求停止 AGY。" if cancelled else "追加已提交，等待 AGY 确认。")
         if send_id:
-            run.accepted_actions[send_id] = (expected, text)
+            run.accepted_actions[send_id] = (expected, text, receipt)
         run.interactions.clear()
         self._dismiss_agy_dialog(run)
         if not cancelled:
             run.action_id = "agy-" + uuid.uuid4().hex
-            self._append_agy_step(chat_id, run, run.action_id, "followup", "追加指令：" + text[:150], text)
+            run.pending_steers[accepted] = AgySteer(
+                text, expected, send_id, run.action_id, local, time.time(), self._next_answer_message_order(),
+            )
         self._update_agy_remote_state(chat_id)
-        return True, "已请求停止 AGY。" if cancelled else "已向 AGY 追加指令。"
+        return receipt
+
+    def _publish_accepted_agy_steers(self, chat_id, run, *, finish=False):
+        _, turns, current = self._chat_target_for_request(chat_id)
+        for request_id, steer in list(run.pending_steers.items()):
+            if steer.status == "pending" and not finish:
+                break
+            del run.pending_steers[request_id]
+            if steer.status != "accepted":
+                if steer.send_id:
+                    run.accepted_actions[steer.send_id] = (
+                        steer.expected, steer.text, (False, "AGY 未确认此追加。"),
+                    )
+                continue
+            followup = {
+                "question": steer.text, "model": AGY_MODEL_ID, "request_status": "done",
+                "session_id": run.scope[1], "_provider_request_id": steer.action_id,
+                "agy_followup_parent": run.turn_id, "suppress_empty_answer_row": True,
+                "agy_expected_action_id": steer.expected, "client_send_id": steer.send_id,
+                "question_origin": "mc" if steer.local else "rc",
+                "created_at": steer.created_at, "question_order": steer.order,
+            }
+            if steer.message_id:
+                followup["provider_user_message_id"] = steer.message_id
+            if steer.send_id:
+                run.accepted_actions[steer.send_id] = (
+                    steer.expected, steer.text, (True, "AGY 已确认追加。"),
+                )
+            index = len(turns)
+            turns.append(followup)
+            self._mark_chat_turns_dirty(chat_id, index)
+            self._defer_chat_state_save()
+            if current and self.view_mode == "active":
+                if not self._append_submitted_question_to_answer_list(index, followup):
+                    self._refresh_answer_list_preserving_selection()
+            self._play_send_sound()
+            self._update_agy_remote_state(chat_id)
 
     def _update_agy_remote_state(self, chat_id):
         self._invalidate_remote_state_cache()
@@ -1241,17 +1353,6 @@ class AgySessionsMixin:
     def _dismiss_agy_dialog(run):
         if run.dialog is not None and run.dialog.IsModal():
             run.dialog.EndModal(wx.ID_CANCEL)
-
-    def _deliver_agy_delta(self, chat_id: str, turn_idx: int, delta: str) -> None:
-        _, turns, _ = self._chat_target_for_request(chat_id)
-        if not 0 <= turn_idx < len(turns) or turns[turn_idx].get("request_status") != "pending":
-            return
-        self._on_delta_for_chat(turn_idx, delta, chat_id)
-        if chat_id in {self.active_chat_id, self.current_chat_id} and self.view_mode == "active":
-            if not self._navigation_quiet_active() and self._find_answer_row_index(turn_idx) < 0:
-                self._append_completed_answer_to_answer_list(turn_idx, self.active_session_turns[turn_idx])
-        self._invalidate_remote_state_cache()
-        self._push_remote_state(chat_id)
 
     def _close_agy_clients(self) -> None:
         runs = tuple(self._agy_busy.values())

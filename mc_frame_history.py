@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import json
+import logging
 import re
 import shutil
 import sqlite3
@@ -39,6 +40,8 @@ from pathlib import Path
 from realtime_call import DEFAULT_REALTIME_CALL_ROLE, DEFAULT_REALTIME_CALL_SPEECH_RATE
 
 import mc_frame_bindings as bindings
+
+_LOG = logging.getLogger(__name__)
 
 
 def _unfinished_agy_answer(turn: dict) -> bool:
@@ -1192,6 +1195,8 @@ class ChatHistoryMixin:
                 raise RuntimeError("Generated title durable commit could not be confirmed")
         except Exception:
             rollback_generated_title()
+            if agy_scope is not None:
+                _LOG.warning("AGY generated title could not be committed for chat %s", resolved_chat_id)
             try:
                 if callable(getattr(store, "upsert_chat", None)):
                     store.upsert_chat(self._slim_active_chat_state() if chat is self._current_chat_state else chat)
@@ -1239,6 +1244,8 @@ class ChatHistoryMixin:
 
         def _finish(title: str) -> None:
             self._first_question_title_jobs.discard(job)
+            if is_agy and not title:
+                _LOG.warning("AGY Chinese title generation did not return a usable title for chat %s", resolved_chat_id)
             self._apply_generated_first_question_title(
                 resolved_chat_id, normalized_question, title, expected_title_revision, **title_scope,
             )

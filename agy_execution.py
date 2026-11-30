@@ -3,6 +3,102 @@
 import difflib
 import json
 import math
+import re
+
+
+_CHINESE = re.compile(r"[\u3400-\u9fff\U00020000-\U000323af]")
+_SENTENCE = re.compile(r"[。！？；]+[”’」』）】]*")
+
+
+def agy_message_phase(update):
+    return str(update.get("phase") or "").casefold()
+
+
+def agy_final_phase(update):
+    return agy_message_phase(update) in {"final", "final_answer"}
+
+
+class AgyPublicOutput:
+    """Buffer complete public units while retaining the provider's raw answer."""
+
+    def __init__(self):
+        self.raw = []
+        self.messages = []
+        self.pending = {}
+        self.fences = {}
+        self.indices = {}
+
+    def record(self, update, text):
+        self.raw.append(text)
+        self.messages.append((agy_message_phase(update), update.get("messageId"), text))
+
+    def answer(self):
+        return "".join(text for _, _, text in self._answer_chunks())
+
+    def answer_message_id(self):
+        return next((identity for _, identity, _ in reversed(self._answer_chunks())
+                     if isinstance(identity, str) and identity), "")
+
+    def _answer_chunks(self):
+        final = [chunk for chunk in self.messages if chunk[0] in {"final", "final_answer"}]
+        if final:
+            return final
+        commentary_ids = {identity for phase, identity, _ in self.messages
+                          if phase == "commentary" and isinstance(identity, str) and identity}
+        return [chunk for chunk in self.messages
+                if chunk[0] != "commentary"
+                and (not isinstance(chunk[1], str) or chunk[1] not in commentary_ids)]
+
+    def progress(self, update, text):
+        if agy_final_phase(update):
+            return
+        key = update.get("messageId") or "public"
+        if not isinstance(key, str):
+            key = "public"
+        self.pending[key] = self.pending.get(key, "") + text
+        yield from self._drain(key)
+
+    def flush_progress(self):
+        for key in self.pending:
+            yield from self._drain(key, complete=True)
+
+    def _drain(self, key, *, complete=False):
+        pending = self.pending[key]
+        fenced = self.fences.get(key)
+        for line in pending.splitlines(keepends=True):
+            ended = line.endswith("\n") or complete
+            marker = re.match(r"^\s*(`{3,}|~{3,})", line)
+            if marker:
+                if not ended:
+                    break
+                fence = marker.group(1)
+                if fenced is None:
+                    fenced = fence
+                elif fence[0] == fenced[0] and len(fence) >= len(fenced):
+                    fenced = None
+                pending = pending[len(line):]
+                continue
+            if ended:
+                parts = [line]
+                pending = pending[len(line):]
+            elif not fenced:
+                end = 0
+                parts = []
+                for boundary in _SENTENCE.finditer(line):
+                    parts.append(line[end:boundary.end()])
+                    end = boundary.end()
+                pending = pending[end:]
+            else:
+                break
+            if not fenced:
+                for part in parts:
+                    part = part.strip()
+                    if _CHINESE.search(part):
+                        index = self.indices.get(key, 0)
+                        self.indices[key] = index + 1
+                        yield f"public:{key}:{index}", "commentary", part, part
+        self.pending[key] = pending
+        self.fences[key] = fenced
 
 
 def _json(value):

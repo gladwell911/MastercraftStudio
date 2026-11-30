@@ -471,7 +471,10 @@ class RemoteRoutesMixin:
         cached = cache.get(cache_key)
         if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == signature:
             return dict(cached[1])
-        answer = "" if model == AGY_MODEL_ID and answer_md == REQUESTING_TEXT else answer_md
+        agy_in_progress = model == AGY_MODEL_ID and str(turn.get("request_status") or "") in {
+            "pending", "queued", "running", "unknown", "failed", "cancelled",
+        }
+        answer = "" if model == AGY_MODEL_ID and (answer_md == REQUESTING_TEXT or agy_in_progress) else answer_md
         payload = {
             "question": question,
             "client_send_id": str(turn.get("client_send_id") or ""),
@@ -1487,7 +1490,8 @@ class RemoteRoutesMixin:
         active_turn_index = self._active_turn_index_value() if active else -1
         if active and self._safe_int(last_step.get("turn_idx"), -1) != active_turn_index:
             last_step = {}
-        last_turn = turns[-1] if turns and isinstance(turns[-1], dict) else {}
+        last_turn = (turns[active_turn_index] if 0 <= active_turn_index < len(turns)
+                     and isinstance(turns[active_turn_index], dict) else {})
         return 200, {
             "active": active,
             "active_turn_index": active_turn_index,
@@ -1553,7 +1557,8 @@ class RemoteRoutesMixin:
                 if active and context["turns_count"] != len(source["turns"]):
                     raise ValueError("EXECUTION_SOURCE_PENDING")
                 if active and source["turns"]:
-                    last_turn = source["turns"][-1]
+                    last_turn = (source["turns"][active_index]
+                                 if 0 <= active_index < len(source["turns"]) else {})
                     if (str(last_turn.get("question") or "") != context["last_turn_question"]
                             or str(last_turn.get("answer_md") or "") != context["last_turn_answer"]):
                         raise ValueError("EXECUTION_SOURCE_PENDING")

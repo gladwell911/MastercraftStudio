@@ -75,14 +75,15 @@ def test_agy_weighted_cache_rate_and_partial_turn_use_exact_counts():
              "agy_prompt_usage": {"inputTokens": 1000, "cachedReadTokens": 200, "totalTokens": 1200}}
     latest = {**prior, "agy_prompt_usage": {"inputTokens": 3000, "cachedReadTokens": 2100, "totalTokens": 3200}}
     assert agy_information.agy_session_rows(chat, [prior, latest])[1:] == [
-        "会话累计 token：4400", "当前缓存命中：70.0%（2100 token）", "累计缓存命中：57.5%（2300 token）",
+        "会话累计 token：4400", "当前缓存命中：70.0%（2100 token）", "累计缓存命中：57.5%（2300 token），覆盖 2/2 个回合",
     ]
     latest["agy_usage_partial"] = True
     assert agy_information.agy_session_rows(chat, [prior, latest])[1:] == [
         "会话累计 token：完整累计暂不可用（已记录 4400）", "当前缓存命中：70.0%（2100 token）",
-        "累计缓存命中：完整累计暂不可用（已记录 2300 token）",
+        "累计缓存命中：20.0%（200 token），覆盖 1/2 个回合，全部已记录命中 2300 token",
     ]
     zero = {**prior, "agy_prompt_usage": {"inputTokens": 0, "cachedReadTokens": 0, "totalTokens": 0}}
     assert agy_information.agy_session_rows(chat, [zero])[1:] == [
-        "会话累计 token：0", "当前缓存命中：0 token", "累计缓存命中：0 token",
+        "会话累计 token：0", "当前缓存命中：0 token（命中率暂不可用：输入 token 数为零）",
+        "累计缓存命中：已记录 0 token（命中率暂不可用：缺少完整的正数输入及命中统计）",
     ]

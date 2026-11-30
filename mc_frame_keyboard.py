@@ -2,6 +2,7 @@
 
 import ctypes
 from ctypes import wintypes
+import threading
 from typing import Callable
 
 import mc_frame_bindings as bindings
@@ -59,6 +60,9 @@ class KBDLLHOOKSTRUCT(ctypes.Structure):
 
 
 class GlobalCtrlTapHook:
+    _owner_lock = threading.Lock()
+    _owner = None
+
     def __init__(self, on_ctrl_keyup: Callable[[bool, str], None], on_error: Callable[[str], None] | None = None):
         self.on_ctrl_keyup = on_ctrl_keyup
         self.on_error = on_error
@@ -75,6 +79,9 @@ class GlobalCtrlTapHook:
         self._last_hook_event_at = 0.0
         self._hook_stale_seconds = 0.45
         self._emit_lock = bindings.app.threading.Lock()
+        self._key_lock = threading.RLock()
+        self._generation = 0
+        self._next_hook_retry_at = 0.0
         self._last_emit_at_by_side: dict[str, tuple[float, str]] = {}
         self._poller_left_down = False
         self._poller_right_down = False
@@ -98,9 +105,12 @@ class GlobalCtrlTapHook:
         return True
 
     def start(self) -> None:
-        if self._running:
-            return
-        self._running = True
+        with self._owner_lock:
+            if self._running or self.__class__._owner is not None:
+                return
+            self.__class__._owner = self
+            self._running = True
+            self._generation += 1
         self._thread = bindings.app.threading.Thread(target=self._thread_main, daemon=True)
         self._thread.start()
         self._fallback_thread = bindings.app.threading.Thread(target=self._run_fallback_poller, daemon=True)
@@ -110,6 +120,7 @@ class GlobalCtrlTapHook:
         if not self._running:
             return
         self._running = False
+        self._generation += 1
         try:
             if self._thread_id:
                 ctypes.windll.user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
@@ -119,11 +130,23 @@ class GlobalCtrlTapHook:
             self._thread.join(timeout=1.0)
         if self._fallback_thread and self._fallback_thread.is_alive():
             self._fallback_thread.join(timeout=1.0)
+        with self._owner_lock:
+            if self.__class__._owner is self and not any(
+                thread and thread.is_alive() for thread in (self._thread, self._fallback_thread)
+            ):
+                self.__class__._owner = None
         self._thread = None
         self._fallback_thread = None
         self._thread_id = 0
         self._poller_left_down = False
         self._poller_right_down = False
+        with self._key_lock:
+            self._hook_pressed_at.clear()
+            self._hook_chords.clear()
+            self._pressed_keys.clear()
+            self._poller_pressed_at.clear()
+            self._poller_chords.clear()
+            self._last_emit_at_by_side.clear()
 
     def _thread_main(self) -> None:
         user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -145,7 +168,8 @@ class GlobalCtrlTapHook:
                 kb = ctypes.cast(l_param, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
                 msg = int(w_param)
                 vk = int(kb.vkCode)
-                self._process_hook_key(vk, msg)
+                if self._running:
+                    self._process_hook_key(vk, msg)
             return user32.CallNextHookEx(self._hook, n_code, w_param, l_param)
 
         self._hook_proc = HOOKPROC(_low_level_proc)
@@ -197,6 +221,10 @@ class GlobalCtrlTapHook:
             self._thread_id = 0
 
     def _process_hook_key(self, vk: int, message: int) -> None:
+        with self._key_lock:
+            self._update_hook_key(vk, message)
+
+    def _update_hook_key(self, vk: int, message: int) -> None:
         key_down = message in (WM_KEYDOWN, WM_SYSKEYDOWN)
         if not key_down and message not in (WM_KEYUP, WM_SYSKEYUP):
             return
@@ -222,6 +250,8 @@ class GlobalCtrlTapHook:
         if started is not None:
             combo = side in self._hook_chords or now - started > 0.4
             self._hook_chords.discard(side)
+            self._poller_pressed_at.pop(side, None)
+            self._poller_chords.discard(side)
             self._emit_ctrl_keyup(combo, side, source="hook")
 
     def _run_fallback_poller(self) -> None:
@@ -237,7 +267,12 @@ class GlobalCtrlTapHook:
                         for vk in range(8, 255)
                     )
                 )
+                with self._key_lock:
+                    for key in tuple(self._pressed_keys):
+                        if not user32.GetAsyncKeyState(key) & 0x8000:
+                            self._pressed_keys.discard(key)
                 self._process_poller_state(left_down=left_down, right_down=right_down, combo=combo)
+                self._maintain_hook(left_down or right_down)
                 bindings.app.time.sleep(0.015)
         finally:
             self._using_fallback = False
@@ -248,7 +283,27 @@ class GlobalCtrlTapHook:
             or bindings.app.time.monotonic() - self._last_hook_event_at >= self._hook_stale_seconds
         )
 
+    def _maintain_hook(self, ctrl_down: bool) -> None:
+        now = bindings.app.time.monotonic()
+        if not self._running or now < self._next_hook_retry_at:
+            return
+        if self._thread and self._thread.is_alive():
+            with self._key_lock:
+                has_hook_down = bool(self._hook_pressed_at)
+            if (ctrl_down and not has_hook_down and self._thread_id
+                    and now - self._last_hook_event_at >= self._hook_stale_seconds):
+                self._next_hook_retry_at = now + 1
+                ctypes.windll.user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
+            return
+        self._next_hook_retry_at = now + 5
+        self._thread = bindings.app.threading.Thread(target=self._thread_main, daemon=True)
+        self._thread.start()
+
     def _process_poller_state(self, *, left_down: bool, right_down: bool, combo: bool = False) -> None:
+        with self._key_lock:
+            self._reconcile_physical_keys(left_down, right_down, combo)
+
+    def _reconcile_physical_keys(self, left_down, right_down, combo):
         now = bindings.app.time.monotonic()
         for side, old, down in (("left", self._poller_left_down, left_down),
                                 ("right", self._poller_right_down, right_down)):
@@ -256,12 +311,19 @@ class GlobalCtrlTapHook:
                 self._poller_pressed_at.setdefault(side, now)
                 if combo:
                     self._poller_chords.add(side)
-            elif old:
-                started = self._poller_pressed_at.pop(side, now)
-                chord = side in self._poller_chords or now - started > 0.4
+            elif old or side in self._hook_pressed_at:
+                hook_started = self._hook_pressed_at.get(side)
+                if hook_started is not None and now - hook_started < 0.035:
+                    continue
+                started = self._poller_pressed_at.pop(side, None)
+                chord = side in self._poller_chords or side in self._hook_chords
                 self._poller_chords.discard(side)
-                if self._should_use_poller_release():
-                    self._emit_ctrl_keyup(chord, side, source="poller")
+                if hook_started is not None:
+                    self._hook_pressed_at.pop(side)
+                    self._hook_chords.discard(side)
+                    self._emit_ctrl_keyup(chord or now - hook_started > 0.4, side, source="poller")
+                elif started is not None and self._should_use_poller_release():
+                    self._emit_ctrl_keyup(chord or now - started > 0.4, side, source="poller")
         self._poller_left_down = left_down
         self._poller_right_down = right_down
 
@@ -274,7 +336,13 @@ class GlobalCtrlTapHook:
             if (now - last) < 0.06 and (not source or source != previous_source):
                 return
             self._last_emit_at_by_side[side_key] = (now, source)
-        bindings.app.wx_call_after_if_alive(self.on_ctrl_keyup, combo_used, side_key)
+        generation = self._generation
+
+        def deliver():
+            if self._generation == generation and (self._running or generation == 0):
+                self.on_ctrl_keyup(combo_used, side_key)
+
+        bindings.app.wx_call_after_if_alive(deliver)
 
     @property
     def backend_state(self) -> str:

@@ -1009,10 +1009,6 @@ class ChatFrame(
         self.file_manager_list.SetName("文件管理")
         right.Add(self.file_manager_list, 1, wx.EXPAND | wx.ALL, 10)
         self.file_manager_list.Hide()
-        self.extracted_file_list = wx.ListBox(panel, style=wx.LB_SINGLE)
-        self.extracted_file_list.SetName("提取文件")
-        right.Add(self.extracted_file_list, 1, wx.EXPAND | wx.ALL, 10)
-        self.extracted_file_list.Hide()
         root.Add(right, 2, wx.EXPAND)
         panel.SetSizer(root)
 
@@ -1074,7 +1070,6 @@ class ChatFrame(
         self.execution_list_model = IncrementalListBoxModel(self.execution_list)
         self.file_manager_list_model = IncrementalListBoxModel(self.file_manager_list)
         self.file_manager_ids = []
-        self.extracted_file_list_model = IncrementalListBoxModel(self.extracted_file_list)
         self.extracted_file_ids = []
         self.notes_notebook_list_model = IncrementalListBoxModel(self.notes_notebook_list)
         self.notes_entry_list_model = IncrementalListBoxModel(self.notes_entry_list)
@@ -1127,8 +1122,6 @@ class ChatFrame(
         self.file_manager_list.Bind(wx.EVT_KEY_DOWN, self._monitored_ui_handler("file_manager_key_down", self._on_file_manager_key_down))
         self.file_manager_list.Bind(wx.EVT_CONTEXT_MENU, self._on_file_manager_context)
         self.file_manager_list.Bind(wx.EVT_LISTBOX_DCLICK, lambda _evt: self._open_selected_file_manager_record())
-        self.extracted_file_list.Bind(wx.EVT_KEY_DOWN, self._monitored_ui_handler("extracted_file_key_down", self._on_extracted_file_key_down))
-        self.extracted_file_list.Bind(wx.EVT_CONTEXT_MENU, self._on_extracted_file_context)
         self.history_list.Bind(wx.EVT_KEY_DOWN, self._monitored_ui_handler("history_key_down", self._on_history_key_down))
         self.history_list.Bind(wx.EVT_CHAR, self._on_history_char)
         self.history_list.Bind(wx.EVT_LEFT_DOWN, self._on_history_mouse_down)

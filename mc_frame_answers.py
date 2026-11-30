@@ -977,6 +977,8 @@ class AnswersMixin:
             if result_unknown:
                 target_turns[turn_idx].update(answer_md="", request_status="unknown",
                                              request_error=err, request_recoverable=False)
+            elif err and used_model == AGY_MODEL_ID:
+                target_turns[turn_idx].update(answer_md="", suppress_empty_answer_row=True)
             elif err:
                 target_turns[turn_idx]["answer_md"] = err
             else:
@@ -1058,19 +1060,29 @@ class AnswersMixin:
             else:
                 self._refresh_history(None)
 
-        should_play_finish_sound = not result_unknown and ((not is_openclaw_model(used_model)) or err)
-        if should_play_finish_sound:
+        should_play_finish_sound = (
+            not result_unknown and (used_model != AGY_MODEL_ID or not err)
+            and (not is_openclaw_model(used_model) or err)
+        )
+        if should_play_finish_sound and used_model != AGY_MODEL_ID:
             self._play_finish_sound()
+        focus_answer = False
         if should_render and self.view_mode == "active":
             turn = target_turns[turn_idx] if 0 <= turn_idx < len(target_turns) else {}
             self._schedule_accepted_answer_refresh(resolved_chat_id, turn)
             if self._navigation_quiet_active():
-                self._mark_background_answer_list_dirty()
-                return
-            if not result_unknown and self._append_completed_answer_to_answer_list(turn_idx, turn):
-                self._focus_latest_answer()
+                if used_model == AGY_MODEL_ID:
+                    self._refresh_answer_list_preserving_selection(refresh_execution=False)
+                else:
+                    self._mark_background_answer_list_dirty()
+            elif not result_unknown and self._append_completed_answer_to_answer_list(turn_idx, turn):
+                focus_answer = True
             else:
                 self._refresh_answer_list_preserving_selection()
+        if should_play_finish_sound and used_model == AGY_MODEL_ID:
+            self._play_finish_sound()
+        if focus_answer:
+            self._focus_latest_answer()
 
     def _focus_latest_answer(self):
         if getattr(self, "_chat_navigation_timer", None) is not None:

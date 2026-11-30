@@ -70,8 +70,11 @@ def should_show_execution_step(step) -> bool:
         return True
     if step.get("codex_terminal_step") and display_kind in {"command", "artifact", "thinking"}:
         return bool(list_text or detail_text)
-    if step.get("provider") == "agy" and display_kind in {"tool", "reasoning", "plan", "usage", "followup", "error"}:
-        return bool(list_text or detail_text)
+    if step.get("provider") == "agy":
+        if display_kind in {"tool", "reasoning", "thinking", "plan", "usage", "followup", "command"}:
+            return False
+        if display_kind in {"commentary", "error", "user_input", "permission"}:
+            return bool(list_text or detail_text)
     if display_kind == "error":
         return False
     hidden_status_texts = {"开始处理本轮请求", "本轮处理结束", "active", "idle"}
@@ -193,7 +196,8 @@ def execution_turn_context_steps(
         return list(steps or [])
     indices = []
     if view_mode == "history":
-        indices = [index for index, turn in enumerate(turns) if isinstance(turn, dict)][-1:]
+        indices = [index for index, turn in enumerate(turns)
+                   if isinstance(turn, dict) and not turn.get("agy_followup_parent")][-1:]
         if not indices:
             return list(steps or [])
     if view_mode == "active" and 0 <= active_turn_index < len(turns):
@@ -218,7 +222,10 @@ def execution_turn_context_steps(
     question = str(turn.get("question") or "").strip()
     answer_md = str(turn.get("answer_md") or "").strip()
     answer = ""
-    if answer_md and answer_md != requesting_text and not turn.get("private_reasoning"):
+    final_or_other_provider = (
+        turn.get("model") != "agy/main" or turn.get("request_status") in (None, "", "done")
+    )
+    if answer_md and answer_md != requesting_text and not turn.get("private_reasoning") and final_or_other_provider:
         answer = answer_to_plain(answer_md, str(turn.get("model") or selected_model or "")).strip()
 
     def timestamp(raw_kind: str):

@@ -1,10 +1,45 @@
+import hashlib
 import threading
 import time
 
 import wx
+import pytest
 
 import main
 import mc_frame_requests
+from chat_client import AttachmentReadError, read_openrouter_claude_attachments
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "utf-16", "gb18030"])
+def test_claude_opus_uses_decoded_text_without_modifying_input(tmp_path, encoding):
+    source = tmp_path / "report.txt"
+    original = "中文技术说明，包含路径 report.txt\r\n下一行。"
+    payload = original.encode(encoding)
+    source.write_bytes(payload)
+    model = "anthropic/claude-opus-4.6"
+    assert read_openrouter_claude_attachments(model, [{"path": str(source)}]) == [
+        ("report.txt", "text/plain", original)
+    ]
+    assert hashlib.sha256(source.read_bytes()).digest() == hashlib.sha256(payload).digest()
+
+
+def test_claude_preflight_isolates_corrupt_draft_file(frame, monkeypatch, tmp_path, wait_for_wx):
+    corrupt = tmp_path / "corrupt.txt"
+    corrupt.write_bytes(b"\x00\x01\xff\xfe")
+    valid = tmp_path / "valid.txt"
+    valid.write_bytes("可保留".encode("gb18030"))
+    file = [{"path": str(corrupt), "name": corrupt.name}]
+    with pytest.raises(AttachmentReadError):
+        read_openrouter_claude_attachments("anthropic/claude-opus-4.6", file)
+    errors = []
+    monkeypatch.setattr(wx, "MessageBox", lambda message, *_args: errors.append(message))
+    frame.input_edit.SetValue("保留提问")
+    frame._queue_input_attachments(file + [{"path": str(valid), "name": valid.name}])
+    assert frame._submit_question(frame.input_edit.GetValue(), model="anthropic/claude-opus-4.6") == (True, "")
+    wait_for_wx(lambda: bool(errors), "corrupt attachment preflight")
+    assert [item["path"] for item in frame._pending_input_attachments] == [str(valid)]
+    assert corrupt.name not in frame.input_edit.GetValue()
+    assert valid.name in frame.input_edit.GetValue()
 
 
 def _key_event(key_code, *, ctrl=False, alt=False):

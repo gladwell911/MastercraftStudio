@@ -101,6 +101,11 @@ class AgyPrompt:
     cancelling: bool = False
     usage: dict = field(default_factory=dict)
     request_count: int = 0
+    steers: dict[int, str] = field(default_factory=dict)
+    accepted_steers: set[int] = field(default_factory=set)
+    successful_results: dict = field(default_factory=dict)
+    first_user_message_id: str = ""
+    user_echoes: dict[str, str] = field(default_factory=dict)
 
     def wait(self) -> str:
         try:
@@ -320,6 +325,10 @@ class AgyAcpClient:
                         if params.get("sessionId") == self.session_id:
                             if self.on_session_info and update.get("sessionUpdate") == "session_info_update":
                                 self.on_session_info(self.session_id, update)
+                            if self._turn is not None and update.get("sessionUpdate") == "user_message_chunk":
+                                steer_id = self._steer_echo(self._turn, update, params.get("requestId"))
+                                if steer_id is not None:
+                                    update = dict(update, agy_steer_request_id=steer_id)
                             if callback:
                                 callback(update)
                 elif request_id is not None:
@@ -342,35 +351,72 @@ class AgyAcpClient:
                         future.set_exception(AgyError("AGY 运行进程已退出，请检查本机安装和登录状态"))
             self._process.stdout.close()
 
+    @staticmethod
+    def _accept_steer(turn, request_id, update=None):
+        if request_id in turn.accepted_steers:
+            return
+        turn.accepted_steers.add(request_id)
+        turn.on_update({"sessionUpdate": "steer_accepted", "requestId": request_id,
+                        "messageId": (update or {}).get("messageId")})
+
+    def _steer_echo(self, turn, update, request_id):
+        request_id = update.get("requestId", request_id)
+        identity = update.get("messageId")
+        if type(request_id) is int and request_id in turn.steers:
+            self._accept_steer(turn, request_id, update)
+            return request_id
+        if not isinstance(identity, str) or not identity:
+            return None
+        if not turn.first_user_message_id:
+            turn.first_user_message_id = identity
+        if identity == turn.first_user_message_id or not turn.steers:
+            return None
+        content = update.get("content")
+        text = content.get("text") if isinstance(content, dict) else None
+        if not isinstance(text, str):
+            return None
+        received = turn.user_echoes[identity] = turn.user_echoes.get(identity, "") + text
+        matches = [pending for pending in turn.request_ids
+                   if pending not in turn.accepted_steers and turn.steers.get(pending) == received]
+        if len(matches) == 1:
+            self._accept_steer(turn, matches[0], update)
+            return matches[0]
+        return None
+
     def _settle_prompt_request(self, turn, request_id, payload):
-        latest = turn.request_ids[-1] == request_id
         turn.request_ids.remove(request_id)
-        if not latest:
-            return
         error = payload.get("error")
-        if isinstance(error, dict):
-            failure = self._request_error("session/prompt", error)
-            if turn.request_ids:
-                turn.on_update({"sessionUpdate": "steer_error", "requestId": request_id, "text": str(failure)})
-                return
-            self._turn = None
-            turn.completion.set_exception(failure)
-            return
-        self._turn = None
         result = payload.get("result")
         reason = result.get("stopReason") if isinstance(result, dict) else None
-        if isinstance(reason, str) and reason:
-            usage = result.get("usage")
-            if isinstance(usage, dict):
-                turn.usage = {
-                    key: usage[key] for key in (
-                        "inputTokens", "outputTokens", "cachedReadTokens",
-                        "cachedWriteTokens", "thoughtTokens", "totalTokens",
-                    ) if type(usage.get(key)) is int and usage[key] >= 0
-                }
-            turn.completion.set_result(reason)
+        if isinstance(error, dict):
+            failure = self._request_error("session/prompt", error)
+            if request_id in turn.steers:
+                turn.on_update({"sessionUpdate": "steer_error", "requestId": request_id, "text": str(failure)})
+        elif isinstance(reason, str) and reason:
+            turn.successful_results[request_id] = result
+            if request_id in turn.steers and reason != "cancelled":
+                self._accept_steer(turn, request_id)
         else:
-            turn.completion.set_exception(AgyResultUnknown("AGY 没有返回原生终态，回合结果未知，请检查原会话。"))
+            failure = AgyResultUnknown("AGY 没有返回原生终态，回合结果未知，请检查原会话。")
+            if request_id in turn.steers:
+                turn.on_update({"sessionUpdate": "steer_error", "requestId": request_id, "text": str(failure)})
+        winner = max(turn.successful_results, default=-1)
+        if any(pending_id > winner for pending_id in turn.request_ids):
+            return
+        self._turn = None
+        if winner < 0:
+            turn.completion.set_exception(failure)
+            return
+        result = turn.successful_results[winner]
+        usage = result.get("usage")
+        if isinstance(usage, dict):
+            turn.usage = {
+                key: usage[key] for key in (
+                    "inputTokens", "outputTokens", "cachedReadTokens",
+                    "cachedWriteTokens", "thoughtTokens", "totalTokens",
+                ) if type(usage.get(key)) is int and usage[key] >= 0
+            }
+        turn.completion.set_result(result["stopReason"])
 
     def _handle_request(self, request_id, method: str, params: dict) -> None:
         if method not in {"session/request_permission", "elicitation/create"}:
@@ -508,14 +554,16 @@ class AgyAcpClient:
         }})
         turn.request_ids.append(request_id)
         turn.request_count += 1
+        return request_id
 
-    def steer_prompt(self, turn, question) -> bool:
+    def steer_prompt(self, turn, question) -> int | None:
         with self._lock:
             if self._turn is not turn or turn.cancelling:
-                return False
-            self._send_prompt(turn, question)
+                return None
+            request_id = self._send_prompt(turn, question)
+            turn.steers[request_id] = question
             self._cancel_pending(turn)
-            return True
+            return request_id
 
     def cancel_prompt(self, turn) -> bool:
         with self._lock:

@@ -9,7 +9,7 @@ from remote_nats import RemoteNatsTransport
 from shared_terminal_routes import dispatch_terminal
 
 
-@pytest.mark.parametrize("controller", ["remote", "desktop"])
+@pytest.mark.parametrize("controller", ["remote", "desktop", "remote-rejected"])
 def test_agy_shared_terminal_keeps_tool_tail_after_steer(
     frame, tmp_path, monkeypatch, wait_for_wx, controller, request,
 ):
@@ -36,21 +36,38 @@ for line in sys.stdin:
         if original is None:
             original = id
             update("tool_call", toolCallId="delay", title="wait marker", status="in_progress")
+            update("agent_message_chunk", phase="commentary", messageId="progress",
+                   content={"type":"text","text":"正在检查。"})
         else:
+            if Path("reject-steer").exists():
+                update("agent_message_chunk", phase="final_answer", messageId="original-final",
+                       content={"type":"text","text":"原回合有效结果"})
             reply(original, stopReason="end_turn")
             Path("old-request-ended").touch()
+            while not Path("acknowledge-steer").exists():
+                time.sleep(0.01)
+            if Path("reject-steer").exists():
+                send(id=id, error={"code":-32000,"message":"steer rejected"})
+                continue
+            update("user_message_chunk", requestId=id, messageId="steer-message",
+                   content={"type":"text","text":"append"})
             while not Path("complete-latest-request").exists():
                 time.sleep(0.01)
             send(method="session/update", params={"sessionId":"wrong","update":{"sessionUpdate":"tool_call","toolCallId":"other","title":"another session"}})
             update("tool_call_update", toolCallId="delay", status="completed",
                    content=[{"type":"content", "content":{"type":"text","text":"tool tail marker"}}])
-            update("agent_message_chunk", content={"type":"text","text":"完整中文回答 🧪 尾标"})
+            update("agent_message_chunk", phase="final_answer",
+                   content={"type":"text","text":"完整中文回答 🧪 尾标"})
             reply(id, stopReason="end_turn")
 """, encoding="utf-8")
     monkeypatch.setenv("MC_AGY_EXECUTABLE", sys._base_executable)
     monkeypatch.setattr(AgyAcpClient, "command", staticmethod(lambda executable: [executable, "-u", str(transcript)]))
     monkeypatch.setattr(frame, "_schedule_first_question_auto_title", lambda *args: None)
     monkeypatch.setattr(frame, "_schedule_async_archive_rename", lambda *args: None)
+    sounds = []
+    monkeypatch.setattr(frame, "_play_send_sound", lambda: sounds.append("send"))
+    if controller == "remote-rejected":
+        (tmp_path / "reject-steer").touch()
     transport = RemoteNatsTransport(
         pair_id="default", token="synthetic", on_new_chat=frame._remote_api_new_chat,
         on_message=frame._remote_api_message_ui, on_state=frame._remote_api_state_ui,
@@ -83,18 +100,20 @@ for line in sys.stdin:
 
     wait_for_wx(lambda: any("wait marker" in row["text"] for row in watch()["steps"]), "live AGY execution")
     frame._flush_chat_state_save()
-    assert any("wait marker" in row["list_text"] for row in page()), page()
+    assert any("正在检查。" in row["list_text"] for row in page()), page()
+    assert not any("wait marker" in row["list_text"] for row in page()), page()
     assert watch()["state"] == "pending"
     assert not frame.chat_store.pending_outbox(pair_id="default", lane="notification")
     assert any("wait marker" in step["text"] for step in watch()["steps"])
-    before = next(row for row in page() if "wait marker" in row["list_text"])
+    before = next(row for row in page() if "正在检查。" in row["list_text"])
     state = route("state", chat_id=chat_id)[1]
     token = state["native_turn_id"]
     assert state["running"] and token
     assert route("message", chat_id=chat_id, text="wrong", expected_native_turn_id="old")[0] == 409
     action = {"chat_id": chat_id, "text": "append", "expected_native_turn_id": token,
               "client_send_id": uuid.uuid4().hex}
-    if controller == "remote":
+    sounds_before_steer = len(sounds)
+    if controller.startswith("remote"):
         assert route("message", **action)[0] == 200
         assert route("message", **action)[0] == 200
     else:
@@ -102,6 +121,17 @@ for line in sys.stdin:
         assert frame._on_send_clicked(None)
     wait_for_wx((tmp_path / "old-request-ended").exists, "older ACP request ended")
     assert watch()["state"] == "pending"
+    questions = lambda: [turn["question"] for turn in route("state", chat_id=chat_id)[1]["turns"]]
+    assert questions() == ["terminal task"] and len(sounds) == sounds_before_steer
+    (tmp_path / "acknowledge-steer").touch()
+    if controller == "remote-rejected":
+        wait_for_wx(lambda: watch()["state"] == "done", "original ACP request survives rejection")
+        assert watch()["answer"] == "原回合有效结果"
+        assert questions() == ["terminal task"] and len(sounds) == sounds_before_steer
+        assert route("message", **action)[0] == 409
+        return
+    wait_for_wx(lambda: questions() == ["terminal task", "append"], "native steer accepted")
+    assert len(sounds) == sounds_before_steer + 1
     assert route("state", chat_id=chat_id)[1]["native_turn_id"] != token
     assert route("message", chat_id=chat_id, text="/stop", expected_native_turn_id=token)[0] == 409
     (tmp_path / "complete-latest-request").touch()
@@ -112,11 +142,12 @@ for line in sys.stdin:
                 "the durable AGY notification")
     fact, = frame.chat_store.pending_outbox(pair_id="default", lane="notification")
     state = route("state", chat_id=chat_id)[1]
-    assert state["turns"][-1]["message_id"] in fact["event_id"]
-    after = [row for row in page() if "wait marker" in row["list_text"]]
+    assert state["turns"][0]["message_id"] in fact["event_id"]
+    after = [row for row in page() if "正在检查。" in row["list_text"]]
     assert len(after) == 1
     assert after[0]["row_id"] == before["row_id"]
-    assert "tool tail marker" in after[0]["detail_text"]
+    assert "tool tail marker" not in after[0]["detail_text"]
+    assert any("wait marker" in step["text"] for step in watch()["steps"])
     assert not any("another session" in row["list_text"] for row in page())
 
 

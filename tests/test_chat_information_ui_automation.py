@@ -230,7 +230,7 @@ def test_mobile_information_reads_archived_owner_without_switching_desktop(frame
     desktop, target, published, reads, ready = _scoped_information_fixture(frame, monkeypatch)
     status, snapshot = _information_command(frame)
     assert status == 200 and snapshot["detail_rows"] == frame._chat_information_rows(target, "codex/main")
-    assert len(snapshot["detail_rows"]) == 6 and len(snapshot["rows"]) == 4 and ready.wait(2)
+    assert len(snapshot["detail_rows"]) == 5 and len(snapshot["rows"]) == 4 and ready.wait(2)
     read = reads[0]
     payload = dict(read, native_usage={"session_total_tokens": 700,
         "context_usage": {"source": "codex", "used_tokens": 100, "context_window": 1000},
@@ -1307,7 +1307,7 @@ def test_codex_chat_information_list_arrows_and_escape_restore_focus(frame, wx_a
     wx_app.Yield()
     assert main.wx.Window.FindFocus() is dialog.information_list
     assert dialog.information_list.GetStrings()[0] == "当前上下文：已用 4.6%（11891 / 258400 token）"
-    assert dialog.information_list.GetCount() == 6
+    assert dialog.information_list.GetCount() == 5
 
     _send_key(dialog.information_list, 0x28)
     wx_app.Yield()
@@ -1517,12 +1517,12 @@ def test_codex_total_and_weekly_quota_rows_ignore_stale_reply(frame, wx_app, mon
              "rate_limits": {"rateLimits": {"limitId": "codex", "secondary": {
                  "windowDurationMins": 10080, "usedPercent": 25, "resetsAt": time.time() + 3600}}}}
     frame._on_codex_worker_message("chat-1", {"type": "chat_information", "id": "req-old", "payload": stale})
-    assert dialog.information_list.GetString(5) == "Codex 周额度：暂不可用"
+    assert dialog.information_list.GetString(4) == "Codex 周额度：暂不可用"
 
     fresh = dict(stale, generation=2)
     frame._on_codex_worker_message("chat-1", {"type": "chat_information", "id": "req-new", "payload": fresh})
-    assert "剩余 75.0%" in dialog.information_list.GetString(5)
-    assert "本地重置" in dialog.information_list.GetString(5)
+    assert "剩余 75.0%" in dialog.information_list.GetString(4)
+    assert "本地重置" in dialog.information_list.GetString(4)
     assert dialog.information_list.GetSelection() == 1
     assert main.wx.Window.FindFocus() is dialog.information_list
 
@@ -1570,7 +1570,7 @@ def test_codex_quota_recalculates_cached_reset_after_local_week_changes(frame, w
     monkeypatch.setattr(frame, "_request_codex_chat_information", lambda *_a: request.append(True))
     assert frame._show_chat_information()
     dialog = frame._chat_information_dialog
-    assert dialog.information_list.GetString(5) == "Codex 周额度：暂不可用"
+    assert dialog.information_list.GetString(4) == "Codex 周额度：暂不可用"
     assert request == [True]
 
     identity = dialog.identity
@@ -1586,17 +1586,17 @@ def test_codex_quota_recalculates_cached_reset_after_local_week_changes(frame, w
     frame._flush_codex_background_updates()
     saved = frame.chat_store.load_chat(chat["id"], include_execution_steps=False)
     assert saved["codex_weekly_quota"] == {"usedPercent": 40, "resetsAt": datetime(2029, 1, 1, 9, 30).timestamp()}
-    assert list(dialog.information_list.GetStrings())[5:] == ["Codex 周额度：剩余 60.0%，本地重置 下周一 09点30分"]
+    assert list(dialog.information_list.GetStrings())[4:] == ["Codex 周额度：剩余 60.0%，本地重置 下周一 09点30分"]
     dialog.Close()
     wx_app.Yield()
 
     clock[0] = datetime(2029, 1, 1, 0, 0)
     assert frame._show_chat_information()
     dialog = frame._chat_information_dialog
-    assert dialog.information_list.GetString(5) == "Codex 周额度：剩余 60.0%，本地重置 周一 09点30分"
+    assert dialog.information_list.GetString(4) == "Codex 周额度：剩余 60.0%，本地重置 周一 09点30分"
     clock[0] = datetime(2029, 1, 1, 10, 0)
     dialog._on_refresh_timer(None)
-    assert dialog.information_list.GetString(5) == "Codex 周额度：已过期"
+    assert dialog.information_list.GetString(4) == "Codex 周额度：已过期"
     dialog.Close()
     wx_app.Yield()
 
@@ -1620,13 +1620,12 @@ def test_codex_information_account_states_and_identity_switch(frame, wx_app, mon
                "account": {"account": {"type": "apiKey", "id": "account-1"}},
                "rate_limits_error": "not available"}
     frame._on_codex_worker_message("chat-1", {"type": "chat_information", "id": "req-1", "payload": payload})
-    assert dialog.information_list.GetString(5) == "Codex 周额度：API key 账号不适用"
+    assert dialog.information_list.GetString(4) == "Codex 周额度：API key 账号不适用"
 
     frame._chat_information_request = ("req-2", 2, identity)
     payload = dict(payload, generation=2, account={"account": None}, rate_limits_error="")
     frame._on_codex_worker_message("chat-1", {"type": "chat_information", "id": "req-2", "payload": payload})
-    assert dialog.information_list.GetString(4) == "Codex 账号：未登录"
-    assert dialog.information_list.GetString(5) == "Codex 周额度：未登录"
+    assert dialog.information_list.GetString(4) == "Codex 周额度：未登录"
 
     current_rows = list(dialog.information_list.GetStrings())
     frame._chat_information_request = ("req-3", 3, dialog.identity)
@@ -1684,13 +1683,13 @@ def test_first_codex_information_read_starts_worker_off_ui_thread(frame, wx_app,
     assert started.wait(1)
     assert calls[0] is not threading.main_thread()
     assert main.wx.Window.FindFocus() is dialog.information_list
-    assert dialog.information_list.GetString(5) == "Codex 周额度：暂不可用"
+    assert dialog.information_list.GetString(4) == "Codex 周额度：暂不可用"
     release.set()
     deadline = time.monotonic() + 2
-    while time.monotonic() < deadline and "剩余 80.0%" not in dialog.information_list.GetString(5):
+    while time.monotonic() < deadline and "剩余 80.0%" not in dialog.information_list.GetString(4):
         wx_app.Yield()
         time.sleep(0.01)
-    assert "剩余 80.0%" in dialog.information_list.GetString(5)
+    assert "剩余 80.0%" in dialog.information_list.GetString(4)
     assert main.wx.Window.FindFocus() is dialog.information_list
     dialog.Close()
     wx_app.Yield()

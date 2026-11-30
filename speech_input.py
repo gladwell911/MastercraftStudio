@@ -60,10 +60,14 @@ class _Session:
     delivered: set = field(default_factory=set)
     converged: bool = False
     milestones: dict = field(default_factory=dict)
+    startup_watchdog: threading.Timer | None = None
+    cleanup_watchdog: threading.Timer | None = None
 
 
 class VoiceInputController:
     FIRST_FRAME_TIMEOUT = 2.0
+    STARTUP_TIMEOUT = 8.0
+    CLEANUP_TIMEOUT = 8.0
     MAX_RECORDING_SECONDS = 180.0
 
     def __init__(self, on_state_change, on_result, on_error, on_stop_recording=None,
@@ -170,6 +174,44 @@ class VoiceInputController:
                 buffer=session.buffer, started_at=session.started_at)
             session.future = asyncio.run_coroutine_threadsafe(self._network(session), self._asr_loop)
             self._audio_queue.put(session)
+            session.startup_watchdog = threading.Timer(
+                self.STARTUP_TIMEOUT, self._handle_startup_timeout, args=(session,))
+            session.startup_watchdog.daemon = True
+            session.startup_watchdog.start()
+
+    def _handle_startup_timeout(self, session):
+        self._fail(session, "录音设备启动超时，请重试", starting_only=True)
+
+    def _arm_cleanup_watchdog(self, session, *, delay=None, replace=False):
+        if session.cleanup_watchdog is not None:
+            if not replace:
+                return
+            session.cleanup_watchdog.cancel()
+        watchdog = threading.Timer(
+            self.CLEANUP_TIMEOUT if delay is None else delay,
+            lambda: self._handle_cleanup_timeout(session, watchdog),
+        )
+        session.cleanup_watchdog = watchdog
+        watchdog.daemon = True
+        watchdog.start()
+
+    def _handle_cleanup_timeout(self, session, watchdog):
+        with self._lock:
+            if (self._session is not session or session.converged or self._closed
+                    or session.cleanup_watchdog is not watchdog):
+                return
+            # The worker remains the sole device owner until it returns.
+            # Queued generations cannot publish callbacks from this owner.
+            session.abort_audio.set()
+            session.intent.set()
+            session.buffer.discard()
+            session.failed = True
+            session.converged = True
+            self.state = "idle"
+            self.detector.reset()
+        self._abort(session)
+        if not session.cancelled:
+            self._emit(session, "error", "语音结算超时，请重试")
 
     def _stream_text(self, session, text):
         with self._lock:
@@ -196,9 +238,11 @@ class VoiceInputController:
                 session.network_done = True
             self._converge(session)
 
-    def _fail(self, session, message):
+    def _fail(self, session, message, *, starting_only=False):
         with self._lock:
             if self._session is not session or session.cancelled or session.failed or self._closed:
+                return
+            if starting_only and self.state != "starting":
                 return
             with session.buffer.lock:
                 if session.buffer.committed:
@@ -208,7 +252,9 @@ class VoiceInputController:
             session.failed = True
             session.abort_audio.set()
             session.intent.set()
+            was_finishing = self.state == "finishing"
             self.state = "cancelling"
+            self._arm_cleanup_watchdog(session, replace=was_finishing)
         self._emit(session, "error", message)
         self._abort(session)
 
@@ -256,6 +302,8 @@ class VoiceInputController:
                                     and not session.failed and not self._closed):
                                 self.state = "recording"
                                 session.ready = True
+                                if session.startup_watchdog is not None:
+                                    session.startup_watchdog.cancel()
                                 session.milestones["first_frame"] = session.buffer.first_frame_at
                         if session.ready:
                             self._emit(session, "ready")
@@ -272,7 +320,7 @@ class VoiceInputController:
                         break
                     remaining = recording_deadline - time.monotonic()
                     if remaining <= 0:
-                        self.stop_and_transcribe()
+                        self.stop_and_transcribe(expected_session=session)
                         break
                     session.intent.wait(min(.02, remaining))
                 if "stop" in session.milestones and not session.abort_audio.is_set():
@@ -298,15 +346,30 @@ class VoiceInputController:
                         except Exception as exc:
                             self._fail(session, f"麦克风不可用：{exc}")
                 # PortAudio stop/close has quiesced its final callback before sealing.
-                self._mark(session, "device_stopped")
-                session.audio_done.set()
-                if not session.cancelled and not session.failed:
-                    session.buffer.seal()
-                    self._mark(session, "sealed")
+                with self._lock:
+                    self._mark(session, "device_stopped")
+                    session.audio_done.set()
+                    if not session.cancelled and not session.failed:
+                        session.buffer.seal()
+                        self._mark(session, "sealed")
+                        if self._session is session and self.state == "finishing":
+                            client = session.client
+                            remaining_connect = 0 if "connected" in client.milestones else max(
+                                0, client.started_at + client.CONNECT_TIMEOUT - time.monotonic(),
+                            )
+                            # The device watchdog can now give way to the ASR
+                            # protocol budgets, plus time for the loop to unwind.
+                            self._arm_cleanup_watchdog(
+                                session, replace=True,
+                                delay=remaining_connect + client.DRAIN_TIMEOUT + client.FINAL_TIMEOUT
+                                + client.CLEANUP_TIMEOUT + self.CLEANUP_TIMEOUT,
+                            )
                 self._converge(session)
 
-    def stop_and_transcribe(self):
+    def stop_and_transcribe(self, *, expected_session=None):
         with self._lock:
+            if expected_session is not None and self._session is not expected_session:
+                return
             if self.state == "starting":
                 starting = True
             elif self.state == "recording" and self._session:
@@ -315,6 +378,7 @@ class VoiceInputController:
                 self.state = "finishing"
                 self._mark(session, "stop")
                 session.intent.set()
+                self._arm_cleanup_watchdog(session)
             else:
                 return
         if starting:
@@ -330,6 +394,9 @@ class VoiceInputController:
             if self._session is not session:
                 return
             session.converged = True
+            for watchdog in (session.startup_watchdog, session.cleanup_watchdog):
+                if watchdog is not None:
+                    watchdog.cancel()
             with session.buffer.lock:
                 valid = (not session.failed and not session.cancelled and not self._closed
                          and not session.buffer.failure and not session.buffer.cancelled
@@ -357,11 +424,14 @@ class VoiceInputController:
             session = self._session
             if not session or self.state == "closed":
                 return
+            was_finishing = self.state == "finishing"
             session.cancelled = True
             session.abort_audio.set()
             session.intent.set()
             session.buffer.discard()
             self.state = "idle" if session.converged else "cancelling"
+            if not session.converged:
+                self._arm_cleanup_watchdog(session, replace=was_finishing)
             self.detector.reset()
         self._abort(session)
 
@@ -373,6 +443,9 @@ class VoiceInputController:
             self.state = "closed"
             session = self._session
             if session:
+                for watchdog in (session.startup_watchdog, session.cleanup_watchdog):
+                    if watchdog is not None:
+                        watchdog.cancel()
                 session.cancelled = True
                 session.abort_audio.set()
                 session.intent.set()

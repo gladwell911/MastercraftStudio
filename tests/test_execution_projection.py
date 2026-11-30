@@ -1,5 +1,6 @@
 import pytest
 
+from agy_execution import AgyPublicOutput
 from execution_projection import (
     collapse_kimi_execution_lifecycle,
     execution_command_list_text,
@@ -33,6 +34,39 @@ def test_execution_content_filter_and_list_text_match_desktop_rules():
     assert should_show_execution_step({"display_kind": "command", "kimi_summary": "已运行工具"})
     assert execution_list_text_from_detail("第一行\n第二行", "plan") == "计划：第一行 第二行"
     assert execution_command_list_text("item_completed", "test", "pytest", 0) == "命令：完成执行 test pytest 退出码：0"
+
+
+def test_agy_public_fragments_only_publish_complete_chinese_units():
+    output = AgyPublicOutput()
+    update = {"messageId": "stable"}
+    assert list(output.progress(update, "English only\n正在读取 C:/")) == []
+    rows = list(output.progress(update, "work/report.md\n```python\nprint('隐藏')\n```\n验证了。还有尾巴"))
+    assert [(row[0], row[2]) for row in rows] == [
+        ("public:stable:0", "正在读取 C:/work/report.md"),
+        ("public:stable:1", "验证了。"),
+    ]
+    assert [row[2] for row in output.flush_progress()] == ["还有尾巴"]
+    assert not should_show_execution_step({"provider": "agy", "display_kind": "tool", "list_text": "工具"})
+    assert should_show_execution_step({"provider": "agy", "display_kind": "error", "list_text": "错误"})
+
+
+def test_agy_final_phase_retains_unfiltered_answer():
+    output = AgyPublicOutput()
+    output.record({"phase": "commentary"}, "正在处理。")
+    output.record({"phase": "final_answer"}, "First paragraph\n\n")
+    output.record({"phase": "final_answer"}, "最终答案。")
+    assert output.answer() == "First paragraph\n\n最终答案。"
+    assert not list(output.progress({"phase": "final_answer"}, "最终答案。"))
+
+
+def test_agy_mixed_phase_final_keeps_source_order_and_message_identity():
+    output = AgyPublicOutput()
+    output.record({"phase": "commentary", "messageId": "progress"}, "正在")
+    output.record({"messageId": "progress"}, "处理。")
+    output.record({"messageId": "final"}, "English\n")
+    output.record({"messageId": "final"}, "完整终答")
+    assert output.answer() == "English\n完整终答"
+    assert output.answer_message_id() == "final"
 
 
 def test_projected_kimi_update_keeps_id_and_duplicate_legacy_text_stays_distinct():

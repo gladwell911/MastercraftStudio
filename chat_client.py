@@ -1,5 +1,6 @@
 ﻿import json
 import base64
+import codecs
 import os
 import re
 from pathlib import Path
@@ -37,8 +38,36 @@ AttachmentContent = tuple[str, str, bytes | str]
 MAX_OPENROUTER_ATTACHMENT_BYTES = 32 * 1024 * 1024
 
 
+class AttachmentReadError(ValueError):
+    def __init__(self, failures: list[tuple[str, str]]) -> None:
+        self.failed_paths = {path for path, _ in failures}
+        super().__init__("；".join(message for _, message in failures))
+
+
 def is_openrouter_claude_model(model: str) -> bool:
     return str(model or "").strip().casefold().startswith("anthropic/claude")
+
+
+def _decode_text_attachment(data: bytes) -> str:
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        encodings = ("utf-16",)
+    elif data.startswith(codecs.BOM_UTF8):
+        encodings = ("utf-8-sig",)
+    else:
+        encodings = ("utf-8", "gb18030")
+    for encoding in encodings:
+        try:
+            text = data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+        if not all(char.isprintable() or char in "\t\r\n" for char in text):
+            break
+        # Legacy decoding accepts arbitrary high bytes as well as real Chinese text.
+        if encoding == "gb18030" and not re.search(r"[\u3400-\u9fff\U00020000-\U000323af]", text):
+            break
+        if text.strip():
+            return text
+    raise ValueError("附件不是可读的 UTF-8、带 BOM 的 UTF-16 或 GB18030 文本")
 
 
 def read_openrouter_claude_attachments(
@@ -46,41 +75,52 @@ def read_openrouter_claude_attachments(
 ) -> list[AttachmentContent]:
     """Check every selected file before the send commits the editor draft."""
     prepared = []
+    failures = []
     model_id = model.partition(":")[0].casefold()
     for attachment in attachments:
         path = Path(str(attachment["path"]))
         name = Path(str(attachment.get("name") or path.name)).name
-        extension = path.suffix.casefold()
-        mime = OPENROUTER_IMAGE_MIME.get(extension)
-        if mime is not None:
-            if re.match(r"anthropic/claude-(?:instant|[12](?:[.-]|$))", model_id):
-                raise ValueError(f"模型 {model} 不支持图片附件：{name}")
-        elif extension == ".pdf":
-            mime = "application/pdf"
-        elif extension in OPENROUTER_TEXT_EXTENSIONS:
-            mime = "text/plain"
-        else:
-            raise ValueError(f"附件 {name} 的扩展名 {extension or '缺失'} 不受支持")
         try:
-            with path.open("rb") as handle:
-                data = handle.read(byte_budget + 1)
-        except OSError as exc:
-            raise ValueError(f"无法读取附件 {name}：{exc.strerror or '读取失败'}") from exc
-        if len(data) > byte_budget:
-            raise ValueError(f"附件 {name} 超出本次请求可读取的附件容量")
-        byte_budget -= len(data)
-        if not data:
-            raise ValueError(f"附件 {name} 没有内容")
-        if mime == "text/plain":
-            try:
-                encoding = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
-                data = data.decode(encoding)
-                if "\x00" in data:
-                    raise ValueError
-            except ValueError as exc:
-                raise ValueError(f"文本附件 {name} 的编码无效，请保存为 UTF-8 或带 BOM 的 UTF-16") from exc
+            mime, data, size = _read_openrouter_claude_attachment(model, model_id, path, name, byte_budget)
+        except ValueError as exc:
+            failures.append((str(attachment["path"]), str(exc)))
+            continue
         prepared.append((name, mime, data))
+        byte_budget -= size
+    if failures:
+        raise AttachmentReadError(failures)
     return prepared
+
+
+def _read_openrouter_claude_attachment(model: str, model_id: str, path: Path,
+                                      name: str, byte_budget: int) -> tuple[str, bytes | str, int]:
+    extension = path.suffix.casefold()
+    mime = OPENROUTER_IMAGE_MIME.get(extension)
+    if mime is not None:
+        if re.match(r"anthropic/claude-(?:instant|[12](?:[.-]|$))", model_id):
+            raise ValueError(f"模型 {model} 不支持图片附件：{name}")
+    elif extension == ".pdf":
+        mime = "application/pdf"
+    elif extension in OPENROUTER_TEXT_EXTENSIONS:
+        mime = "text/plain"
+    else:
+        raise ValueError(f"附件 {name} 的扩展名 {extension or '缺失'} 不受支持")
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(byte_budget + 1)
+    except OSError as exc:
+        raise ValueError(f"无法读取附件 {name}：{exc.strerror or '读取失败'}") from exc
+    if len(data) > byte_budget:
+        raise ValueError(f"附件 {name} 超出本次请求可读取的附件容量")
+    size = len(data)
+    if not data:
+        raise ValueError(f"附件 {name} 没有内容")
+    if mime == "text/plain":
+        try:
+            data = _decode_text_attachment(data)
+        except ValueError as exc:
+            raise ValueError(f"文本附件 {name} 的编码无效，请保存为 UTF-8、带 BOM 的 UTF-16 或 GB18030") from exc
+    return mime, data, size
 
 
 def _attachment_parts(attachments: list[AttachmentContent]) -> list[dict]:

@@ -14,6 +14,26 @@ from chat_store import ChatStore
 from native_history import NativeSessionIdentity, NativeSessionSnapshot
 
 
+def test_replay_attaches_followup_identity_and_final_to_same_native_round():
+    replay = _AgyReplay("session")
+    for kind, message, content, phase in [
+        ("user_message_chunk", "original", "首问", ""),
+        ("agent_message_chunk", "progress", "进行中", "commentary"),
+        ("user_message_chunk", "followup", "好的，", ""),
+        ("user_message_chunk", "followup", "继续", ""),
+        ("agent_message_chunk", "final", "最终正文", ""),
+    ]:
+        replay.update({"sessionUpdate": kind, "turnId": "round", "messageId": message,
+                       "phase": phase, "content": {"type": "text", "text": content}})
+    (original, followup), _ = replay.completed_history()
+    assert original["question"] == "首问"
+    assert original["answer_md"] == "最终正文" and original["provider_message_id"] == "final"
+    assert followup["question"] == "好的，继续"
+    assert followup["provider_user_message_id"] == "followup"
+    assert followup["agy_followup_parent"] == "round" and not followup.get("answer_md")
+    assert ChatStore._native_turn_matches({"question": "好的，继续", "provider_user_message_id": "followup"}, followup)
+
+
 FAKE_AGY = r"""
 import json, os, sys
 from pathlib import Path
@@ -607,7 +627,7 @@ def test_agy_process_exit_keeps_observed_ids_and_never_publishes_a_final(
         if with_partial:
             (tmp_path / "second-part").touch()
             wait_for_wx_main_loop(
-                lambda: any("第二段" in turn.get("answer_md", "") for turn in db.load_turns(owner)),
+                lambda: any("第二段" in turn.get("agy_partial_answer_md", "") for turn in db.load_turns(owner)),
                 "second partial chunk saved before EOF",
             )
             saved_pending, = db.load_turns(owner)

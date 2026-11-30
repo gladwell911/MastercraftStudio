@@ -13,6 +13,24 @@ def test_global_ctrl_callback_forwarding(frame):
     assert seen == [(True, "right"), (False, "left")]
 
 
+def test_physical_release_retires_missing_hook_keyup_once(monkeypatch):
+    now = [1.0]
+    monkeypatch.setattr(main.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(main, "wx_call_after_if_alive", lambda callback, *args: callback(*args))
+    events = []
+    hook = main.GlobalCtrlTapHook(lambda combo, side: events.append((combo, side)))
+    for side, vk in (("left", main.VK_LCONTROL), ("right", main.VK_RCONTROL)):
+        hook._last_hook_event_at = now[0]
+        hook._process_hook_key(vk, main.WM_KEYDOWN)
+        hook._process_poller_state(left_down=side == "left", right_down=side == "right")
+        now[0] += 0.07
+        hook._process_poller_state(left_down=False, right_down=False)
+        hook._last_hook_event_at = now[0]
+        hook._process_hook_key(vk, main.WM_KEYUP)
+        now[0] += 0.10
+    assert events == [(False, "left"), (False, "right")]
+
+
 def test_on_done_plays_finish_sound_before_focusing_latest_answer(frame, monkeypatch):
     frame.Show()
     frame.active_chat_id = "chat-finish-order"
