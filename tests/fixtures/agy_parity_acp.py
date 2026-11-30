@@ -7,6 +7,7 @@ import time
 import uuid
 
 
+sys.stdin.reconfigure(encoding="utf-8")
 workspace = Path(sys.argv[1])
 options = [
     {"id": "model", "category": "model", "type": "select",
@@ -51,6 +52,9 @@ for line in sys.stdin:
         result = {"configOptions": options}
     elif method == "session/prompt":
         question = params["prompt"][0]["text"]
+        if question == "拒绝追加验收":
+            write({"id": message["id"], "error": {"code": -32000, "message": "fixture rejects append"}})
+            continue
         if question == "运行中清除验收":
             update(session_id, "agent_message_chunk", content={"type": "text", "text": "旧回合执行中"})
             continue

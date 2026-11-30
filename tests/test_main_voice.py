@@ -31,6 +31,38 @@ def test_physical_release_retires_missing_hook_keyup_once(monkeypatch):
     assert events == [(False, "left"), (False, "right")]
 
 
+def test_missing_release_after_independent_hook_rebuild_has_one_receipt(monkeypatch):
+    from types import SimpleNamespace
+
+    now = [10.0]
+    monkeypatch.setattr(main.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(main, "wx_call_after_if_alive", lambda callback, *args: callback(*args))
+    events = []
+    hook = main.GlobalCtrlTapHook(lambda combo, side: events.append((combo, side)))
+    hook._running = True
+    hook._thread = SimpleNamespace(is_alive=lambda: False)
+    installs = []
+
+    def install(target, daemon):
+        assert daemon
+        def start():
+            installs.append(target)
+            hook._hook = object()
+            hook._last_hook_event_at = now[0]
+        return SimpleNamespace(start=start, is_alive=lambda: True)
+
+    monkeypatch.setattr(main.threading, "Thread", install)
+    hook._maintain_hook(ctrl_down=False)
+    assert len(installs) == 1
+    hook._process_hook_key(main.VK_RCONTROL, main.WM_KEYDOWN)
+    hook._process_poller_state(left_down=False, right_down=True)
+    now[0] += 0.08
+    hook._process_poller_state(left_down=False, right_down=False)
+    hook._last_hook_event_at = now[0]
+    hook._process_hook_key(main.VK_RCONTROL, main.WM_KEYUP)
+    assert events == [(False, "right")]
+
+
 def test_on_done_plays_finish_sound_before_focusing_latest_answer(frame, monkeypatch):
     frame.Show()
     frame.active_chat_id = "chat-finish-order"

@@ -13,7 +13,7 @@ from chat_client import AttachmentReadError, read_openrouter_claude_attachments
 @pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "utf-16", "gb18030"])
 def test_claude_opus_uses_decoded_text_without_modifying_input(tmp_path, encoding):
     source = tmp_path / "report.txt"
-    original = "中文技术说明，包含路径 report.txt\r\n下一行。"
+    original = "中文技术说明，包含全角\u3000和不换行\u00a0空格。\r\n下一行。\t"
     payload = original.encode(encoding)
     source.write_bytes(payload)
     model = "anthropic/claude-opus-4.6"
@@ -21,6 +21,18 @@ def test_claude_opus_uses_decoded_text_without_modifying_input(tmp_path, encodin
         ("report.txt", "text/plain", original)
     ]
     assert hashlib.sha256(source.read_bytes()).digest() == hashlib.sha256(payload).digest()
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16", "gb18030"])
+def test_claude_accepts_unicode_whitespace_only_text(tmp_path, encoding):
+    source = tmp_path / "separators.txt"
+    original = "\u3000\u2003\n"
+    payload = original.encode(encoding)
+    source.write_bytes(payload)
+    assert read_openrouter_claude_attachments(
+        "anthropic/claude-opus-4.6", [{"path": str(source)}],
+    ) == [("separators.txt", "text/plain", original)]
+    assert source.read_bytes() == payload
 
 
 def test_claude_preflight_isolates_corrupt_draft_file(frame, monkeypatch, tmp_path, wait_for_wx):
@@ -40,6 +52,30 @@ def test_claude_preflight_isolates_corrupt_draft_file(frame, monkeypatch, tmp_pa
     assert [item["path"] for item in frame._pending_input_attachments] == [str(valid)]
     assert corrupt.name not in frame.input_edit.GetValue()
     assert valid.name in frame.input_edit.GetValue()
+
+
+def test_claude_preflight_retains_individually_valid_files_over_total_budget(
+        frame, monkeypatch, tmp_path, wait_for_wx):
+    payload = b"content\n"
+    files = []
+    for name in ("first.txt", "second.txt"):
+        path = tmp_path / name
+        path.write_bytes(payload)
+        files.append({"path": str(path), "name": name})
+    errors = []
+    monkeypatch.setattr(wx, "MessageBox", lambda message, *_args: errors.append(message))
+    monkeypatch.setattr(mc_frame_requests, "read_openrouter_claude_attachments",
+                        lambda model, items: read_openrouter_claude_attachments(
+                            model, items, byte_budget=len(payload) * 2 - 1))
+    frame.input_edit.SetValue("保留全部附件")
+    frame._queue_input_attachments(files)
+    draft = frame.input_edit.GetValue()
+    assert frame._submit_question(draft, model="anthropic/claude-opus-4.6") == (True, "")
+    wait_for_wx(lambda: bool(errors), "total attachment budget error")
+    assert "总大小" in errors[0]
+    assert [item["path"] for item in frame._pending_input_attachments] == [item["path"] for item in files]
+    assert frame.input_edit.GetValue() == draft
+    assert all((tmp_path / item["name"]).read_bytes() == payload for item in files)
 
 
 def _key_event(key_code, *, ctrl=False, alt=False):

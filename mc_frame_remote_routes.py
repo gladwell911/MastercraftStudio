@@ -52,6 +52,14 @@ class RemoteRoutesMixin:
             pending = self._agy_interaction_payload(snapshot["chat_id"], run)
             self._apply_shared_remote_state(snapshot, bool(run), run.action_id if run else "", pending,
                                             include_request=include_request)
+            if include_request:
+                receipts = getattr(self, "_agy_steer_receipts", {}).get(snapshot["chat_id"], {})
+                if receipts:
+                    snapshot["agy_append_results"] = [
+                        {"client_send_id": send_id, "expected_native_turn_id": steer.expected,
+                         "status": steer.status, "message": steer.error[:512]}
+                        for send_id, steer in receipts.items()
+                    ]
             return
         if is_kimi_model(chat.get("model", "")):
             owner = self._kimi_active_control_owner(chat)

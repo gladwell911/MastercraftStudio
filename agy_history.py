@@ -3,13 +3,14 @@
 from contextlib import contextmanager
 from datetime import datetime
 import json
+import math
 from pathlib import Path
 import time
 
 from agy_acp import (
     AGY_MODEL_ID, AgyAcpClient, AgyError, agy_session_is_busy, normalize_agy_workspace, validate_workspace,
 )
-from agy_execution import AgyPublicOutput, agy_message_phase
+from agy_execution import AgyPublicOutput
 from native_history import NativeDeletionRejected, NativeSessionIdentity, NativeSessionSnapshot
 
 
@@ -129,6 +130,7 @@ class _AgyReplay:
         self.followups = {}
         self.output = AgyPublicOutput()
         self.thoughts = []
+        self.order = 0
 
     def update(self, event: dict) -> None:
         if not isinstance(event, dict):
@@ -137,6 +139,10 @@ class _AgyReplay:
         content = event.get("content")
         text = content.get("text") if isinstance(content, dict) and content.get("type") == "text" else None
         message_id = event.get("messageId")
+        timestamp = _timestamp(event.get("timestamp"))
+        if not math.isfinite(timestamp) or not 0 < timestamp < 9_000_000_000:
+            timestamp = 0
+        self.order = max(self.order + 1, int(timestamp * 1_000_000_000))
         if kind == "user_message_chunk" and isinstance(text, str):
             previous = self.turn.get("provider_user_message_id") if self.turn else ""
             turn_id = event.get("turnId")
@@ -148,10 +154,10 @@ class _AgyReplay:
                     "model": AGY_MODEL_ID, "provider": "agy", "session_id": self.session_id,
                     "provider_user_message_id": message_id, "agy_followup_parent": turn_id,
                     "native_history": True, "request_status": "done", "suppress_empty_answer_row": True,
-                    "question": "",
+                    "question": "", "question_order": self.order,
                 })
                 followup["question"] += text
-                if timestamp := _timestamp(event.get("timestamp")):
+                if timestamp:
                     followup.setdefault("created_at", timestamp)
                 return
             if self.turn is None or (not same_native_turn and (
@@ -160,15 +166,13 @@ class _AgyReplay:
                 self._start_turn(event)
             if not previous and same_native_turn and isinstance(message_id, str) and message_id:
                 self.turn["provider_user_message_id"] = message_id
+            self.turn.setdefault("question_order", self.order)
             self.questions.append(text)
         elif kind in ("agent_message_chunk", "agent_thought_chunk") and isinstance(text, str):
             if self.turn is None:
                 self._start_turn(event)
             if kind == "agent_message_chunk":
-                self.output.record(event, text)
-                answer_at = _timestamp(event.get("timestamp"))
-                if answer_at and agy_message_phase(event) != "commentary":
-                    self.turn["answer_at"] = answer_at
+                self.output.record(event, text, order=self.order, timestamp=timestamp)
             else:
                 self.thoughts.append(text)
         elif kind in ("tool_call", "tool_call_update") and isinstance(event.get("toolCallId"), str):
@@ -200,6 +204,11 @@ class _AgyReplay:
                          assistant_only=not bool(self.questions))
         if message_id := self.output.answer_message_id():
             self.turn["provider_message_id"] = message_id
+        answer_order, answer_at = self.output.answer_position()
+        if answer_order:
+            self.turn["answer_order"] = answer_order
+        if answer_at:
+            self.turn["answer_at"] = answer_at
         # A later distinct turn establishes ordering, without proving the
         # outcome of an earlier prompt whose ACP response was lost.
         turn_id = self.turn.get("agy_native_turn_id")

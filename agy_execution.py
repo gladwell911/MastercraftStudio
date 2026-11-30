@@ -14,8 +14,11 @@ def agy_message_phase(update):
     return str(update.get("phase") or "").casefold()
 
 
-def agy_final_phase(update):
-    return agy_message_phase(update) in {"final", "final_answer"}
+def _public_phase(update):
+    phase = agy_message_phase(update)
+    if phase in {"final", "final_answer"}:
+        return "final"
+    return "commentary" if phase == "commentary" else ""
 
 
 class AgyPublicOutput:
@@ -24,33 +27,67 @@ class AgyPublicOutput:
     def __init__(self):
         self.raw = []
         self.messages = []
+        self.message_phases = {}
         self.pending = {}
         self.fences = {}
         self.indices = {}
 
-    def record(self, update, text):
+    def _observe_phase(self, update):
+        identity = update.get("messageId")
+        identity = identity if isinstance(identity, str) else ""
+        phase = _public_phase(update)
+        if identity and phase:
+            self.message_phases[identity] = phase
+        return phase, identity
+
+    def record(self, update, text, *, order=0, timestamp=0):
         self.raw.append(text)
-        self.messages.append((agy_message_phase(update), update.get("messageId"), text))
+        phase, identity = self._observe_phase(update)
+        self.messages.append((phase, identity, text, order, timestamp))
+        return identity if (phase or self.message_phases.get(identity)) != "commentary" else ""
 
     def answer(self):
-        return "".join(text for _, _, text in self._answer_chunks())
+        return "".join(chunk[2] for chunk in self._answer_chunks())
 
     def answer_message_id(self):
-        return next((identity for _, identity, _ in reversed(self._answer_chunks())
-                     if isinstance(identity, str) and identity), "")
+        return next((chunk[1] for chunk in reversed(self._answer_chunks()) if chunk[1]), "")
+
+    def answer_position(self):
+        order, timestamp = 0, 0
+        for chunk in self._answer_chunks():
+            order = chunk[3]
+            timestamp = chunk[4] or timestamp
+        return order, timestamp
 
     def _answer_chunks(self):
-        final = [chunk for chunk in self.messages if chunk[0] in {"final", "final_answer"}]
-        if final:
-            return final
-        commentary_ids = {identity for phase, identity, _ in self.messages
-                          if phase == "commentary" and isinstance(identity, str) and identity}
-        return [chunk for chunk in self.messages
-                if chunk[0] != "commentary"
-                and (not isinstance(chunk[1], str) or chunk[1] not in commentary_ids)]
+        first_phases = {}
+        for phase, identity, *_ in self.messages:
+            if phase and identity:
+                first_phases.setdefault(identity, phase)
+        has_identified_answer = False
+        answer = []
+        fallback = []
+        seen_phases = {}
+        for chunk in self.messages:
+            declared, identity, *_ = chunk
+            previous = seen_phases.get(identity)
+            if declared and identity:
+                seen_phases[identity] = declared
+            effective = declared or previous or first_phases.get(identity)
+            if effective != "commentary":
+                answer.append(chunk)
+                fallback.append(chunk)
+                if identity or effective == "final":
+                    has_identified_answer = True
+            elif not declared and previous == "commentary":
+                fallback.append(chunk)
+        # An unmarked answer can reuse the preceding commentary ID and
+        # continue anonymously when no independent answer is identifiable.
+        return answer if has_identified_answer else fallback
 
     def progress(self, update, text):
-        if agy_final_phase(update):
+        phase, identity = self._observe_phase(update)
+        if (phase or self.message_phases.get(identity)) == "final":
             return
         key = update.get("messageId") or "public"
         if not isinstance(key, str):

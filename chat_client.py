@@ -3,6 +3,7 @@ import base64
 import codecs
 import os
 import re
+import unicodedata
 from pathlib import Path
 from typing import Callable
 
@@ -39,9 +40,16 @@ MAX_OPENROUTER_ATTACHMENT_BYTES = 32 * 1024 * 1024
 
 
 class AttachmentReadError(ValueError):
-    def __init__(self, failures: list[tuple[str, str]]) -> None:
+    def __init__(self, failures: list[tuple[str, str]], *, over_budget: bool = False) -> None:
         self.failed_paths = {path for path, _ in failures}
-        super().__init__("；".join(message for _, message in failures))
+        messages = [message for _, message in failures]
+        if over_budget:
+            messages.append("所选附件的总大小超出本次请求的附件容量")
+        super().__init__("；".join(messages))
+
+
+class _AttachmentBudgetExceeded(ValueError):
+    pass
 
 
 def is_openrouter_claude_model(model: str) -> bool:
@@ -60,12 +68,14 @@ def _decode_text_attachment(data: bytes) -> str:
             text = data.decode(encoding)
         except UnicodeDecodeError:
             continue
-        if not all(char.isprintable() or char in "\t\r\n" for char in text):
+        if not all(char.isprintable() or char in "\t\r\n"
+                   or unicodedata.category(char).startswith("Z") for char in text):
             break
         # Legacy decoding accepts arbitrary high bytes as well as real Chinese text.
-        if encoding == "gb18030" and not re.search(r"[\u3400-\u9fff\U00020000-\U000323af]", text):
+        if (encoding == "gb18030" and text.strip()
+                and not re.search(r"[\u3400-\u9fff\U00020000-\U000323af]", text)):
             break
-        if text.strip():
+        if text:
             return text
     raise ValueError("附件不是可读的 UTF-8、带 BOM 的 UTF-16 或 GB18030 文本")
 
@@ -76,19 +86,27 @@ def read_openrouter_claude_attachments(
     """Check every selected file before the send commits the editor draft."""
     prepared = []
     failures = []
+    total = 0
+    over_budget = False
     model_id = model.partition(":")[0].casefold()
     for attachment in attachments:
         path = Path(str(attachment["path"]))
         name = Path(str(attachment.get("name") or path.name)).name
         try:
             mime, data, size = _read_openrouter_claude_attachment(model, model_id, path, name, byte_budget)
+        except _AttachmentBudgetExceeded:
+            over_budget = True
+            continue
         except ValueError as exc:
             failures.append((str(attachment["path"]), str(exc)))
             continue
-        prepared.append((name, mime, data))
-        byte_budget -= size
-    if failures:
-        raise AttachmentReadError(failures)
+        total += size
+        if total > byte_budget:
+            over_budget = True
+        if not over_budget:
+            prepared.append((name, mime, data))
+    if failures or over_budget:
+        raise AttachmentReadError(failures, over_budget=over_budget)
     return prepared
 
 
@@ -111,7 +129,7 @@ def _read_openrouter_claude_attachment(model: str, model_id: str, path: Path,
     except OSError as exc:
         raise ValueError(f"无法读取附件 {name}：{exc.strerror or '读取失败'}") from exc
     if len(data) > byte_budget:
-        raise ValueError(f"附件 {name} 超出本次请求可读取的附件容量")
+        raise _AttachmentBudgetExceeded
     size = len(data)
     if not data:
         raise ValueError(f"附件 {name} 没有内容")

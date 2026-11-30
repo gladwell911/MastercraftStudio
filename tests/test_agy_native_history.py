@@ -30,8 +30,55 @@ def test_replay_attaches_followup_identity_and_final_to_same_native_round():
     assert original["answer_md"] == "最终正文" and original["provider_message_id"] == "final"
     assert followup["question"] == "好的，继续"
     assert followup["provider_user_message_id"] == "followup"
+    assert original["question_order"] < followup["question_order"] < original["answer_order"]
+    assert "created_at" not in original and "answer_at" not in original
     assert followup["agy_followup_parent"] == "round" and not followup.get("answer_md")
     assert ChatStore._native_turn_matches({"question": "好的，继续", "provider_user_message_id": "followup"}, followup)
+
+
+def test_replay_retains_final_tail_and_only_excludes_identifiable_commentary():
+    replay = _AgyReplay("session")
+    for identity, phase, text in [
+        ("progress", "commentary", "过程首片"),
+        ("progress", "", "过程尾片"),
+        (None, "", "保留身份不明的原文。"),
+        ("answer", "final", "最终首片"),
+        ("answer", "", "和尾片"),
+        ("afterthought", "commentary", "附带过程"),
+    ]:
+        replay.update({"sessionUpdate": "agent_message_chunk", "messageId": identity,
+                       "phase": phase, "content": {"type": "text", "text": text}})
+    (turn,), _ = replay.completed_history()
+    assert turn["answer_md"] == "保留身份不明的原文。最终首片和尾片"
+    assert turn["provider_message_id"] == "answer"
+
+
+@pytest.mark.parametrize(("chunks", "answer", "identity", "position"), [
+    ([("m", "commentary", "过程"), ("m", "", "正文"), ("m", "", "尾片")],
+     "正文尾片", "m", 3),
+    ([("m", "commentary", "过程"), ("m", "", "正文"), (None, "", "尾片")],
+     "正文尾片", "m", 3),
+    ([("progress", "", "过程首片"), ("progress", "commentary", "过程尾片"),
+      ("answer", "final", "正文")], "正文", "answer", 3),
+    ([("m", "commentary", "过程")], "", "", 0),
+])
+def test_replay_resolves_agent_message_phases_at_settlement(chunks, answer, identity, position):
+    replay = _AgyReplay("session")
+    for index, (message_id, phase, text) in enumerate(chunks, start=1):
+        replay.update({
+            "sessionUpdate": "agent_message_chunk", "messageId": message_id,
+            "phase": phase, "content": {"type": "text", "text": text},
+            "timestamp": 100 + index,
+        })
+    turns, _ = replay.completed_history()
+    if not answer:
+        assert not turns
+        return
+    turn, = turns
+    assert turn["answer_md"] == answer
+    assert turn["provider_message_id"] == identity
+    assert turn["answer_order"] == (100 + position) * 1_000_000_000
+    assert turn["answer_at"] == 100 + position
 
 
 FAKE_AGY = r"""

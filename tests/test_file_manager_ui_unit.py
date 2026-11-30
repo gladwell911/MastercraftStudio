@@ -243,10 +243,13 @@ def test_send_selected_extracted_file_to_phone_fails_when_public_route_unavailab
     published = []
     monkeypatch.setattr(frame, "_broadcast_remote_event", lambda payload: published.append(payload))
 
-    frame._show_file_manager()
-    frame.extracted_file_list.Show()
-    frame.extracted_file_list_model.replace_visible_page([(str(source), source.name)], selected_id=str(source))
-    frame.extracted_file_ids = list(frame.extracted_file_list_model.visible_ids)
+    frame.active_session_turns = [{"question": "文件", "answer_md": str(source), "model": ""}]
+    frame.answer_list.Clear()
+    frame.answer_list.Append(str(source))
+    frame.answer_meta = [("answer", 0, str(source), str(source))]
+    frame.answer_list.SetSelection(0)
+    assert frame._extract_files_from_selected_answer()
+    assert frame._extracted_file_window.IsShown()
 
     assert frame._send_selected_extracted_file_to_phone() is True
     wait_for_wx(lambda: any(row.status == FileTransferStatus.FAILED for row in frame.file_library.list_records()), "failed extracted-file route")

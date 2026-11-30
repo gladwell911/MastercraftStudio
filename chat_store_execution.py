@@ -870,13 +870,21 @@ class ChatStoreExecutionMixin:
         before_step_index: int | None = None,
         include_total: bool = True,
         visible_only: bool = False,
+        include_hidden_tools: bool = False,
     ) -> tuple[int, list[dict[str, Any]]]:
         normalized = str(chat_id or "").strip()
         if not normalized:
             return 0, []
         params: list[Any] = [normalized]
-        where = ("chat_id = ? AND visible=1" if visible_only else
-                 "chat_id = ? AND COALESCE(json_extract(payload_json, '$.projection_ready'), 1) != 0")
+        where = "chat_id = ?"
+        if include_hidden_tools:
+            where += (" AND COALESCE(json_extract(payload_json, '$.projection_ready'), 1) != 0 "
+                      "AND (visible=1 OR (display_kind='tool' "
+                      "AND COALESCE(json_extract(payload_json, '$.private_reasoning'), 0) IN (0, '')))")
+        elif visible_only:
+            where += " AND visible=1"
+        else:
+            where += " AND COALESCE(json_extract(payload_json, '$.projection_ready'), 1) != 0"
         if turn_idx is not None:
             where += " AND turn_idx = ?"
             params.append(int(turn_idx))

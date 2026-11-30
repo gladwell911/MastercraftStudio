@@ -101,11 +101,11 @@ class AgyPrompt:
     cancelling: bool = False
     usage: dict = field(default_factory=dict)
     request_count: int = 0
-    steers: dict[int, str] = field(default_factory=dict)
+    steers: set[int] = field(default_factory=set)
     accepted_steers: set[int] = field(default_factory=set)
     successful_results: dict = field(default_factory=dict)
     first_user_message_id: str = ""
-    user_echoes: dict[str, str] = field(default_factory=dict)
+    steer_echo_owners: dict[str, int] = field(default_factory=dict)
 
     def wait(self) -> str:
         try:
@@ -360,27 +360,26 @@ class AgyAcpClient:
                         "messageId": (update or {}).get("messageId")})
 
     def _steer_echo(self, turn, update, request_id):
-        request_id = update.get("requestId", request_id)
+        reported_id = update.get("requestId")
+        if reported_id is not None and request_id is not None and reported_id != request_id:
+            return None
+        request_id = request_id if reported_id is None else reported_id
         identity = update.get("messageId")
+        identity = identity if isinstance(identity, str) else ""
         if type(request_id) is int and request_id in turn.steers:
+            if request_id not in turn.request_ids and request_id not in turn.accepted_steers:
+                return None
+            if identity:
+                if identity == turn.first_user_message_id:
+                    return None
+                if turn.steer_echo_owners.setdefault(identity, request_id) != request_id:
+                    return None
             self._accept_steer(turn, request_id, update)
             return request_id
-        if not isinstance(identity, str) or not identity:
-            return None
-        if not turn.first_user_message_id:
+        if identity in turn.steer_echo_owners:
+            return turn.steer_echo_owners[identity]
+        if identity and not turn.first_user_message_id:
             turn.first_user_message_id = identity
-        if identity == turn.first_user_message_id or not turn.steers:
-            return None
-        content = update.get("content")
-        text = content.get("text") if isinstance(content, dict) else None
-        if not isinstance(text, str):
-            return None
-        received = turn.user_echoes[identity] = turn.user_echoes.get(identity, "") + text
-        matches = [pending for pending in turn.request_ids
-                   if pending not in turn.accepted_steers and turn.steers.get(pending) == received]
-        if len(matches) == 1:
-            self._accept_steer(turn, matches[0], update)
-            return matches[0]
         return None
 
     def _settle_prompt_request(self, turn, request_id, payload):
@@ -390,16 +389,21 @@ class AgyAcpClient:
         reason = result.get("stopReason") if isinstance(result, dict) else None
         if isinstance(error, dict):
             failure = self._request_error("session/prompt", error)
-            if request_id in turn.steers:
+            if request_id in turn.steers and request_id not in turn.accepted_steers:
                 turn.on_update({"sessionUpdate": "steer_error", "requestId": request_id, "text": str(failure)})
         elif isinstance(reason, str) and reason:
             turn.successful_results[request_id] = result
-            if request_id in turn.steers and reason != "cancelled":
-                self._accept_steer(turn, request_id)
+            if request_id in turn.steers and request_id not in turn.accepted_steers:
+                if reason == "cancelled":
+                    turn.on_update({"sessionUpdate": "steer_error", "requestId": request_id,
+                                    "text": "AGY 已取消此追加。"})
+                else:
+                    self._accept_steer(turn, request_id)
         else:
             failure = AgyResultUnknown("AGY 没有返回原生终态，回合结果未知，请检查原会话。")
-            if request_id in turn.steers:
-                turn.on_update({"sessionUpdate": "steer_error", "requestId": request_id, "text": str(failure)})
+            if request_id in turn.steers and request_id not in turn.accepted_steers:
+                turn.on_update({"sessionUpdate": "steer_error", "requestId": request_id,
+                                "text": str(failure), "outcomeUnknown": True})
         winner = max(turn.successful_results, default=-1)
         if any(pending_id > winner for pending_id in turn.request_ids):
             return
@@ -561,7 +565,7 @@ class AgyAcpClient:
             if self._turn is not turn or turn.cancelling:
                 return None
             request_id = self._send_prompt(turn, question)
-            turn.steers[request_id] = question
+            turn.steers.add(request_id)
             self._cancel_pending(turn)
             return request_id
 

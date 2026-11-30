@@ -4,7 +4,7 @@ import uuid
 
 import pytest
 
-from agy_acp import AgyAcpClient
+from agy_acp import AgyAcpClient, AgyPrompt
 from remote_nats import RemoteNatsTransport
 from shared_terminal_routes import dispatch_terminal
 
@@ -35,13 +35,21 @@ for line in sys.stdin:
     elif method == "session/prompt":
         if original is None:
             original = id
+            update("user_message_chunk", requestId=id, messageId="original-question",
+                   content={"type":"text","text":"terminal task"})
             update("tool_call", toolCallId="delay", title="wait marker", status="in_progress")
+            update("agent_message_chunk", messageId="progress",
+                   content={"type":"text","text":"progress prefix\\n"})
             update("agent_message_chunk", phase="commentary", messageId="progress",
                    content={"type":"text","text":"正在检查。"})
         else:
             if Path("reject-steer").exists():
-                update("agent_message_chunk", phase="final_answer", messageId="original-final",
+                update("agent_message_chunk", messageId="progress",
                        content={"type":"text","text":"原回合有效结果"})
+            update("user_message_chunk", messageId="unattributed",
+                   content={"type":"text","text":"append"})
+            update("user_message_chunk", messageId="unattributed",
+                   content={"type":"text","text":" and continue"})
             reply(original, stopReason="end_turn")
             Path("old-request-ended").touch()
             while not Path("acknowledge-steer").exists():
@@ -56,8 +64,10 @@ for line in sys.stdin:
             send(method="session/update", params={"sessionId":"wrong","update":{"sessionUpdate":"tool_call","toolCallId":"other","title":"another session"}})
             update("tool_call_update", toolCallId="delay", status="completed",
                    content=[{"type":"content", "content":{"type":"text","text":"tool tail marker"}}])
-            update("agent_message_chunk", phase="final_answer",
-                   content={"type":"text","text":"完整中文回答 🧪 尾标"})
+            update("agent_message_chunk", phase="final_answer", messageId="answer",
+                   content={"type":"text","text":"完整中文回答"})
+            update("agent_message_chunk", messageId="answer",
+                   content={"type":"text","text":" 🧪 尾标"})
             reply(id, stopReason="end_turn")
 """, encoding="utf-8")
     monkeypatch.setenv("MC_AGY_EXECUTABLE", sys._base_executable)
@@ -106,6 +116,20 @@ for line in sys.stdin:
     assert not frame.chat_store.pending_outbox(pair_id="default", lane="notification")
     assert any("wait marker" in step["text"] for step in watch()["steps"])
     before = next(row for row in page() if "正在检查。" in row["list_text"])
+    frame.chat_store.append_execution_step(chat_id, {
+        "provider": "agy", "turn_idx": 0, "item_id": "known-error",
+        "display_kind": "error", "list_text": "public watch error",
+    })
+    for index in range(55):
+        frame.chat_store.append_execution_step(chat_id, {
+            "provider": "agy", "turn_idx": 0, "item_id": f"hidden:{index}",
+            "display_kind": "tool", "private_reasoning": "private" if index == 0 else True,
+            "list_text": f"hidden watch tool {index}",
+        })
+    watched = [step["text"] for step in watch()["steps"]]
+    assert "public watch error" in watched and "正在检查。" in watched
+    assert any("wait marker" in text for text in watched)
+    assert not any("hidden watch tool" in text for text in watched)
     state = route("state", chat_id=chat_id)[1]
     token = state["native_turn_id"]
     assert state["running"] and token
@@ -127,7 +151,12 @@ for line in sys.stdin:
     if controller == "remote-rejected":
         wait_for_wx(lambda: watch()["state"] == "done", "original ACP request survives rejection")
         assert watch()["answer"] == "原回合有效结果"
+        assert frame.chat_store.load_turns(chat_id)[0]["provider_message_id"] == "progress"
         assert questions() == ["terminal task"] and len(sounds) == sounds_before_steer
+        result, = route("state", chat_id=chat_id)[1]["agy_append_results"]
+        assert result["client_send_id"] == action["client_send_id"]
+        assert result["expected_native_turn_id"] == token and result["status"] == "rejected"
+        assert "steer rejected" in result["message"]
         assert route("message", **action)[0] == 409
         return
     wait_for_wx(lambda: questions() == ["terminal task", "append"], "native steer accepted")
@@ -137,6 +166,12 @@ for line in sys.stdin:
     (tmp_path / "complete-latest-request").touch()
     wait_for_wx(lambda: watch()["state"] == "done", "completed latest AGY request")
     assert watch()["answer"] == "完整中文回答 🧪 尾标"
+    if controller == "remote":
+        result, = route("state", chat_id=chat_id)[1]["agy_append_results"]
+        assert result["client_send_id"] == action["client_send_id"]
+        assert result["status"] == "accepted"
+        assert route("message", **action)[0] == 200
+        assert len(sounds) == sounds_before_steer + 1
     frame._flush_chat_state_save()
     wait_for_wx(lambda: frame.chat_store.pending_outbox(pair_id="default", lane="notification"),
                 "the durable AGY notification")
@@ -149,6 +184,25 @@ for line in sys.stdin:
     assert "tool tail marker" not in after[0]["detail_text"]
     assert any("wait marker" in step["text"] for step in watch()["steps"])
     assert not any("another session" in row["list_text"] for row in page())
+
+
+def test_agy_steer_confirmation_uses_request_identity_and_exclusive_echoes():
+    events = []
+    turn = AgyPrompt(events.append, None, request_ids=[1, 2, 3], steers={2, 3})
+    client = object.__new__(AgyAcpClient)
+
+    assert client._steer_echo(turn, {"messageId": "original"}, 1) is None
+    assert client._steer_echo(turn, {"messageId": "unattributed",
+                                    "content": {"text": "same draft"}}, None) is None
+    assert client._steer_echo(turn, {"messageId": "native-echo", "requestId": 2}, 3) is None
+    assert not events
+    assert client._steer_echo(turn, {"messageId": "native-echo"}, 2) == 2
+    assert client._steer_echo(turn, {"messageId": "native-echo"}, 3) is None
+    assert client._steer_echo(turn, {"messageId": "native-echo"}, None) == 2
+    assert client._steer_echo(turn, {"messageId": "original"}, 3) is None
+    assert [event["requestId"] for event in events] == [2]
+    client._settle_prompt_request(turn, 3, {"result": {"stopReason": "end_turn"}})
+    assert [event["requestId"] for event in events] == [2, 3]
 
 
 def test_agy_controls_bind_the_exact_native_form_or_permission(frame, tmp_path, monkeypatch, wait_for_wx):
