@@ -1,16 +1,16 @@
 # 当前交接
 
+更新日期 2026-11-30。源码工作树为 `D:/code/sj/mc`，`main` 跟踪 `origin/main`。日常 MC 运行自 `D:/code/cx/mc/mc.exe`。
+
 ## 2026-11-30 MC 与 RC 无障碍、同步及 AGY 修复
 
-MC 源码基线为 `030e90a1dc475fada485113e8736e8f2a6f73c33`，录音对照为 `ed094f532be7243ce5bab31886aae3f583e3b66d`，RC 源码基线为 `564b27db180a70553acbe987d71a484d77bc9f5f`。开始时 Windows 日常进程来自 `D:/code/cx/mc/mc.exe`，2026-11-29 21:31:29 启动，文件 SHA-256 为 `C15B571E4ECBA023A309F0851B983909817AD9F417B14D721050B9A8013A742E`。ADB 开始时没有设备，因此本轮未读取日常手机包及当前配对。上一轮现场记录的日常包为 `com.example.zhuge_qa`，配对按来源维护。
+配套源码为 MC `ce6508478a6b4b142d594cab138c43c825945915` 与 RC `d06612ab7fc8bf4920765f14ce2a20ee80e37479`。MC 基线为 `030e90a1dc475fada485113e8736e8f2a6f73c33`，录音对照为 `ed094f532be7243ce5bab31886aae3f583e3b66d`，RC 基线为 `564b27db180a70553acbe987d71a484d77bc9f5f`。
 
-最初的 MC 定向基线为 270 项通过、4 项失败、1 项跳过。改动后的同组为 279 项通过、4 项失败、1 项跳过。两轮同样失败的测试分别是原生 AGY 会话解除忙碌、提取文件发送手机的两个用例、全局反斜线热键测试夹具。RC 的 `_bmad` 在开工前即被 Git 报为 32 个已追踪条目缺失，Windows 拒绝目录遍历、ACL 和重解析点查询。目录链接目标与失效根因未能读取。
+AGY 采用 ACP 确认追加，桌面与手机共用落库的终答和顺序。执行页显示中文公开过程与需处理的提示，CLI watch 仍可查工具步骤。桌面可在独立窗口打开提取的文件，文本附件预检支持 UTF-8、带 BOM 的 UTF-16 和 GB18030。双 Ctrl 的物理松键校验和录音收尾预算已修补。见 [使用说明](../README.txt) 和 [AGY 跨端操作](remote-control.md#agy-聊天信息与待发送设置)。
 
-共享终端定向 3 项通过，核对进行中中文、工具步骤在执行页隐藏并可在 CLI watch 查阅、同回合追加去重、最终回答及通知。使用仓库内的绝对 NATS 路径复跑 AGY 与 Codex 设置回环 2 项通过。
+独立验证 MC 定向 179 项通过，最终差异再验 10 项通过。真实本地 NATS 回环 2 项通过，使用合成供应商覆盖拒绝及消息顺序。MC 广组 236 项通过，5 项与精确基线同错，其中语音时序问题有基线复现日志。命令与分段证据见 [实施计划](../_bmad-output/implementation-artifacts/plan-mc-rc-accessibility-agy-20261130.md#verification) 和 [独立审查修补](../_bmad-output/implementation-artifacts/plan-mc-rc-accessibility-agy-review-repair-20261130.md#auto-run-result)。
 
-日常 MC 与手机包未替换或重启。实体 TalkBack、真机回前台与通知收发、物理左右 Ctrl、争渡和录音音效待配套候选与现场设备复测。见 [RC 测试说明](../../rc/docs/current/testing.md#2026-11-30-mc-与-rc-无障碍同步及-agy-修复)。
-
-更新日期 2026-11-29。日常源码工作树为 `D:/code/sj/mc`，主分支 `main` 跟踪 `origin/main`。本机日常进程的可执行文件为 `D:/code/cx/mc/mc.exe`。三家 CLI 共享会话及跨端复审修补在主分支源码。日常安装沿用现有版本。
+日常 MC 本轮未重启，当前源码尚未部署。2026-11-30 实体测试期间，Flutter 工具卸载了日常 RC。手机已恢复 11 月 28 日正式 APK，验证台式机在线及服务端可见内容，但 Android 无可用恢复集，手机独有数据无法验证恢复。实体候选已有长答节点和首正文焦点证据。实际 TalkBack 发音、双指切换、正式通知，以及物理双 Ctrl 和争渡音效仍待现场验收。笔记本关机，用户确认本轮不测。实体设备禁止直接运行 Flutter 安装或集成测试命令。见 [RC 交接](../../rc/docs/handoff.md#2026-11-30-mc-与-rc-无障碍同步及-agy-修复)。
 
 ## 2026-11-29 Windows Codex 历史刷新进程回收
 

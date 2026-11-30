@@ -29,11 +29,11 @@ MC 轮询 SDK 的播报状态。SDK 初始化期间只重试最新标题，旧 D
 ## 实现约定
 
 - `speech_input.py` 的录音代次绑定触发侧、音频、客户端、FIFO 和回调。音频工作线程串行操作设备，ASR 循环拥有网络对象。GUI 执行排队事件时再次校验代次与窗口状态。
-- `mc_frame_keyboard.py` 用指针宽度的 `HMODULE` 安装 Windows 键盘钩子。安装或消息循环失败时，状态栏报告 Win32 错误码并转用轮询。左右 Ctrl 采用同一个短按与双击窗口，组合键或混合左右短按不会开始录音，钩子和轮询按释放事件去重。`windows_voice_target.py` 使用 Windows UI Automation 绑定外部编辑目标，写入后回读正文确认结果。
+- `mc_frame_keyboard.py` 用指针宽度的 `HMODULE` 安装 Windows 键盘钩子。轮询用物理按键状态补收漏掉的松键，监听失活时尝试重建并保留轮询。左右 Ctrl 采用同一个短按与双击窗口，组合键或混合左右短按不会开始录音，钩子和轮询按释放事件去重。`windows_voice_target.py` 使用 Windows UI Automation 绑定外部编辑目标，写入后回读正文确认结果。
 - `realtime_asr.py` 的单 FIFO 保存连接前后的 16 kHz、单声道、16 位 PCM。设备每 20 ms 回调 320 帧，十次回调组成 200 ms 音频包。封存后发送最后不足一包的 PCM。排队上限为 640,000 字节，另有最多一包发送中。跨线程唤醒合并，超限在 FIFO 锁内标记失败。
 - stop立即进入finishing，音频线程继续接收设备输入延迟和两个回调周期内的尾段，最多120ms。取消、关闭或失败可立即唤醒尾段等待。设备停稳且回调静默后封存FIFO，sender顺序排空，仅发送一个空音频负序终包。只有设备已停、FIFO sealed且排空、终包发送成功、协议final到达且未失败/取消，才原子接纳结果。final可等已开始的终包发送结算，真正提前final仍失败。
 - cancel丢缓冲并异步abort；FIFO失败只触发一次取消，清理中不重复打断。会话network_done/收敛等网络清理结算，不能仅凭running布尔值跳过关闭。
-- 建连含初始请求从接纳起10秒；设备start成功后首帧2秒；已连接且sealed后排空/终包12秒；终包成功后final12秒；网络清理预算3秒。stop不重置建连预算。清理失败可观察，原生驱动永久不返回或真实取消抵抗的回收保证尚未验收。
+- 建连含初始请求从接纳起 10 秒，设备启动成功后等待首帧 2 秒。停止时等音频设备关闭，封存后按剩余建连、排空及终包 12 秒、最终结果 12 秒和网络清理 3 秒继续结算。停止不会重置建连预算。设备关闭超时可退休本代录音，原生驱动永久不返回时的资源回收和重新取得设备仍需另验。
 - `diagnostics`是最多128条的内存元数据记录，含generation、monotonic阶段时间与缓存峰值；排队GUI结果执行后仍更新其投递时间。不保存PCM、转写正文或凭据，也不由音频回调写磁盘。
 
 更完整的规范及锁序见 [架构约定](../_bmad-output/implementation-artifacts/voice-input-startup-20261110/ARCHITECTURE-SPINE.md)。当前完成状态、命令、审查局限及五项现场边界集中维护在 [handoff](handoff.md)；逐阶段证据见 [独立验证](../_bmad-output/implementation-artifacts/verify-voice-input-local-first.md)。受控协议/软件时延测试与物理按键、声学出声、真实云端识别及长稳验收分开报告。
