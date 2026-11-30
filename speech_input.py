@@ -64,6 +64,7 @@ class _Session:
 
 class VoiceInputController:
     FIRST_FRAME_TIMEOUT = 2.0
+    MAX_RECORDING_SECONDS = 180.0
 
     def __init__(self, on_state_change, on_result, on_error, on_stop_recording=None,
                  dispatch=None):
@@ -241,7 +242,8 @@ class VoiceInputController:
                     continue
                 stream.start()
                 self._mark(session, "device_start")
-                deadline = time.monotonic() + self.FIRST_FRAME_TIMEOUT
+                first_frame_deadline = session.milestones["device_start"] + self.FIRST_FRAME_TIMEOUT
+                recording_deadline = session.milestones["device_start"] + self.MAX_RECORDING_SECONDS
                 while not session.intent.is_set():
                     with session.buffer.lock:
                         failure = session.buffer.failure
@@ -258,23 +260,29 @@ class VoiceInputController:
                         if session.ready:
                             self._emit(session, "ready")
                         break
-                    if time.monotonic() >= deadline:
+                    if time.monotonic() >= first_frame_deadline:
                         self._fail(session, "麦克风不可用：未收到录音数据")
                         break
                     session.intent.wait(.01)
-                while not session.intent.wait(.02):
+                while not session.intent.is_set():
                     with session.buffer.lock:
                         failure = session.buffer.failure
                     if failure:
                         self._fail(session, failure)
+                        break
+                    remaining = recording_deadline - time.monotonic()
+                    if remaining <= 0:
+                        self.stop_and_transcribe()
+                        break
+                    session.intent.wait(min(.02, remaining))
                 if "stop" in session.milestones and not session.abort_audio.is_set():
-                    # Cover host input latency plus two callback periods. The
-                    # deadline is measured from key-up and cancellation wakes it.
+                    # Drain device latency after an early stop, up to the recording limit.
                     period = DEVICE_BLOCK_FRAMES / SAMPLE_RATE
                     latency = float(getattr(stream, "latency", 0) or 0)
                     tail_seconds = min(.12, max(0, latency) + 2 * period)
                     self._mark(session, "tail_wait")
-                    remaining = session.milestones["stop"] + tail_seconds - time.monotonic()
+                    tail_deadline = min(session.milestones["stop"] + tail_seconds, recording_deadline)
+                    remaining = tail_deadline - time.monotonic()
                     session.abort_audio.wait(max(0, remaining))
             except Exception as exc:
                 self._fail(session, f"麦克风不可用：{exc}")

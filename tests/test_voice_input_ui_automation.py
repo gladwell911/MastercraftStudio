@@ -15,7 +15,8 @@ def _pump_until(wx_app, predicate, timeout=2):
     wx_app.Yield()
 
 
-def test_local_ready_and_gui_messages_while_asr_connection_is_gated(frame, wx_app, monkeypatch):
+@pytest.mark.parametrize('stop_at_limit', [False, True], ids=['ctrl', 'recording-limit'])
+def test_local_ready_and_gui_messages_while_asr_connection_is_gated(frame, wx_app, monkeypatch, stop_at_limit):
     rig = VoiceRig(monkeypatch)
     cues, spoken, messages = [], [], []
     monkeypatch.setattr(frame, '_play_voice_begin_sound', lambda: cues.append('ready'))
@@ -24,13 +25,16 @@ def test_local_ready_and_gui_messages_while_asr_connection_is_gated(frame, wx_ap
     monkeypatch.setattr(frame, '_call_later_if_alive', lambda _delay, fn, *a: fn(*a) or object())
     monkeypatch.setattr(main.wx.Window, 'FindFocus', lambda: frame.input_edit)
     c = frame._voice_input
+    if stop_at_limit:
+        monkeypatch.setattr(c, 'MAX_RECORDING_SECONDS', .15)
     try:
         frame._on_global_ctrl_keyup(False, 'left')
         frame._on_global_ctrl_keyup(False, 'left')
         main.wx.CallAfter(messages.append, 'responsive')
         _pump_until(wx_app, lambda: cues == ['ready'] and bool(messages))
         assert not rig.sockets
-        frame._on_global_ctrl_keyup(False, 'left')
+        if not stop_at_limit:
+            frame._on_global_ctrl_keyup(False, 'left')
         _pump_until(wx_app, lambda: cues == ['ready', 'stop'])
         rig.connect.set()
         _pump_until(wx_app, lambda: frame.input_edit.GetValue() == f"{rig.text}；\n")

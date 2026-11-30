@@ -53,6 +53,26 @@ def test_local_ready_precedes_connection_and_early_stop_preserves_all_pcm(contro
     assert sum(data.startswith(b'RIFF') for _, data in rig.packets) == 1
 
 
+def test_double_ctrl_recording_limit_transcribes_once_without_another_keypress(controller, rig, monkeypatch):
+    c, seen = controller
+    monkeypatch.setattr(c, 'MAX_RECORDING_SECONDS', .06, raising=False)
+    rig.connect.set()
+    c.on_ctrl_keyup(side='left')
+    c.on_ctrl_keyup(side='left')
+
+    assert rig.stopped.wait(1)
+    wait_until(lambda: bool(seen['results']))
+    c.stop_and_transcribe()
+
+    assert seen['states'] == ['开始录音', '正在识别']
+    assert seen['stop'] == [True]
+    assert seen['results'] == [(rig.text, MODE_DIRECT, 'left')]
+    assert not seen['errors']
+    assert sum(sequence < 0 for sequence, _ in rig.packets) == 1
+    assert c.state == 'idle'
+    rig.assert_closed()
+
+
 def test_stop_keeps_pcm_callback_still_buffered_in_device(controller, rig, monkeypatch):
     import speech_input
 
