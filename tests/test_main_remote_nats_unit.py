@@ -1260,7 +1260,8 @@ def test_file_worker_keeps_ui_responsive_and_commits_original_chat(frame, tmp_pa
 
 
 @pytest.mark.parametrize("provider", ["codex", "kimi", "claude", "unsupported"])
-def test_rc_attachment_wire_upload_and_provider_submission(frame, monkeypatch, tmp_path, provider):
+@pytest.mark.parametrize("instruction", ["Read the attachment", ""])
+def test_rc_attachment_wire_upload_and_provider_submission(frame, monkeypatch, tmp_path, provider, instruction):
     import asyncio
     import base64
     from urllib.request import Request, urlopen
@@ -1375,13 +1376,16 @@ def test_rc_attachment_wire_upload_and_provider_submission(frame, monkeypatch, t
                   "attachment_upload_id": "stable-0"}
         status, response = rpc("file_upload_request", flat_only=True, **upload)
         assert status == 200
+        assert response["attachment_revision"] == 1
         ref = response["file_id"]
         assert rpc("file_upload_request", **upload)[1]["file_id"] == ref
         assert rpc("file_upload_request", **{**upload, "name": "other.png"})[0] == 409
         assert rpc("file_upload_request", **{**upload, "size_bytes": 7})[0] == 409
-        submit = {"text": "Read the attachment", "client_send_id": "stable",
-                  "attachment_file_ids": [ref]}
+        submit = {"text": instruction, "client_send_id": "stable",
+                  "attachment_file_ids": [ref], "attachment_revision": response["attachment_revision"]}
         complete = {"file_id": ref, "size_bytes": 6, "attachment_send_id": "stable"}
+        assert rpc("message", text="")[0] == 400
+        assert rpc("message", **{**submit, "attachment_revision": 2})[0] == 409
         assert rpc("file_complete", **complete)[0] == 409
         assert rpc("message", **submit)[0] == 409
         request = Request(response["upload_url"], data=b"marker", method="PUT")
@@ -1430,13 +1434,16 @@ def test_rc_attachment_wire_upload_and_provider_submission(frame, monkeypatch, t
         assert rpc("message", **{**submit, "text": "changed instruction"})[0] == 409
         assert frame.chat_store.count_turns("chosen-chat") == 1
         assert frame.chat_store.count_turns("different-chat") == 0
-        assert len(questions()) == 1
+        assert len(questions()) == bool(instruction)
+        saved, = frame.chat_store.load_turns("chosen-chat")
+        assert saved["question"] == instruction
+        assert Path(saved["attachments"][0]["path"]).read_bytes() == b"marker"
 
+        instructions = [{"type": "text", "text": instruction}] if instruction else []
         if provider == "codex":
-            assert sent == [[{"type": "text", "text": submit["text"]},
-                             {"type": "localImage", "path": str(library.get_record(ref).stored_path)}]]
+            assert sent == [[*instructions, {"type": "localImage", "path": str(library.get_record(ref).stored_path)}]]
         elif provider == "kimi":
-            assert sent == [[{"type": "text", "text": submit["text"]},
+            assert sent == [[*instructions,
                              {"type": "image", "source": {"kind": "base64", "media_type": "image/png",
                               "data": base64.b64encode(b"marker").decode()}}]]
         else:
@@ -1444,7 +1451,8 @@ def test_rc_attachment_wire_upload_and_provider_submission(frame, monkeypatch, t
             deadline = time.monotonic() + 2
             while not sent and time.monotonic() < deadline:
                 time.sleep(0.01)
-            assert sent == [[{"type": "text", "text": submit["text"]},
+            claude_input = instructions or [{"type": "text", "text": "请读取并说明所附文件的内容。"}]
+            assert sent == [[*claude_input,
                              {"type": "image_url", "image_url": {"url": "data:image/png;base64,bWFya2Vy"}}]]
         partial = {**upload, "attachment_send_id": "partial", "attachment_upload_id": "partial-0"}
         assert rpc("file_upload_request", **partial)[0] == 200

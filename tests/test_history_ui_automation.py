@@ -1,8 +1,106 @@
 import ctypes
+import json
 import time
 
 import main
 import pytest
+
+from native_history import NativeSessionIdentity, NativeSessionSnapshot
+
+
+@pytest.mark.parametrize("evidence", [
+    "complete", "duplicate", "different session", "session_id conflict",
+    "token conflict", "claimed token conflict", "unknown token conflict",
+    "claimed without session", "handoff session conflict", "handoff token conflict",
+    "handoff without token",
+    "other answer", "implicit", "cleared",
+])
+def test_agy_history_reconciles_old_pending_turn_by_owner_and_revision(
+        frame, tmp_path, monkeypatch, wx_app, evidence):
+    store = frame.chat_store
+    owner = "sonnet-fixture"
+    identity = NativeSessionIdentity("default", "agy", "fixture-storage", "native-sonnet")
+    question = "旧存档里的唯一提问"
+    answer = "完整原文\n带有尾标 SONNET_FINAL"
+    chat = {"id": owner, "model": "agy/main", "title": "Sonnet",
+            "native_identity": identity.chat_id, "native_account": "fixture-account",
+            "agy_session_id": identity.session_id, "agy_workspace": str(tmp_path)}
+    store.upsert_chat(chat)
+    for _ in range(7):
+        revision = store.allocate_chat_revision(owner)
+    assert revision == 8
+    pending = {"model": "agy/main", "question": question, "answer_md": main.REQUESTING_TEXT,
+               "request_status": "pending", "_provider_request_id": "legacy-sent-request",
+               "request_resume_token": {"session_id": identity.session_id}}
+    if evidence == "different session":
+        pending["request_resume_token"]["session_id"] = "retired-session"
+    if evidence == "session_id conflict":
+        pending.update(agy_session_id=identity.session_id, session_id="retired-session")
+    if evidence == "token conflict":
+        pending["agy_session_id"] = identity.session_id
+        pending["request_resume_token"]["session_id"] = "retired-session"
+    if evidence.startswith(("claimed", "unknown")):
+        pending.update(
+            agy_native_turn_id="original-turn", provider_user_message_id="user-message",
+            agy_observed_message_id="answer-message",
+        )
+        if evidence.startswith("claimed"):
+            pending["agy_queue_claimed"] = True
+        else:
+            pending["request_status"] = "unknown"
+        if evidence.endswith("conflict"):
+            pending["request_resume_token"]["session_id"] = "retired-session"
+        else:
+            pending.pop("request_resume_token")
+    if evidence.startswith("handoff"):
+        pending.update(
+            request_status="unknown", agy_handoff_prompt=question,
+            terminal_notification_pair="default", agy_session_id=identity.session_id,
+        )
+        if evidence == "handoff session conflict":
+            pending["session_id"] = "retired-session"
+        elif evidence == "handoff token conflict":
+            pending["request_resume_token"]["session_id"] = "retired-session"
+        else:
+            pending.pop("request_resume_token")
+    if evidence == "other answer":
+        pending["answer_md"] = "原记录的其他正文"
+    store.replace_turns(owner, [pending])
+    if evidence == "cleared":
+        store.begin_clear_operation(owner, pair_id="default", idempotency_key="clear-old-prompt")
+    stored_before = store.load_turns(owner)
+    frame.state_path.write_text(json.dumps({"active_chat_id": owner, "active_chat": chat}), encoding="utf-8")
+    monkeypatch.setattr(frame, "_request_native_history_refresh", lambda: None)
+    monkeypatch.setattr(frame, "_start_agy_worker_for_turn", lambda *a, **k: pytest.fail("History replay sent a prompt"))
+    frame._load_state()
+    assert frame._current_chat_state["revision"] == (9 if evidence == "cleared" else 8)
+    assert frame._find_archived_chat(owner)["revision"] == (9 if evidence == "cleared" else 8)
+
+    replayed = {"provider": "agy", "session_id": identity.session_id, "question": question,
+                "request_status": "done", "answer_md": answer, "native_final_explicit": evidence != "implicit",
+                "agy_native_turn_id": "original-turn", "provider_user_message_id": "user-message",
+                "provider_message_id": "answer-message"}
+    replay = [replayed]
+    if evidence == "duplicate":
+        replay.append(dict(replayed, agy_native_turn_id="second-turn", provider_message_id="second-answer"))
+    snapshot = NativeSessionSnapshot(
+        identity, "fixture-account", "agy/main", str(tmp_path), "AGY", updated_at=100,
+        legacy_fields={"agy_session_id": identity.session_id},
+    )
+    def read(session):
+        session.turns = replay
+
+    frame._scan_native_history([(lambda: [snapshot], read)])
+    wx_app.ProcessPendingEvents()
+    first_read = store.load_turns(owner)
+    frame._scan_native_history([(lambda: [snapshot], read)])
+    wx_app.ProcessPendingEvents()
+    assert store.load_turns(owner) == first_read
+    if evidence in {"complete", "claimed without session", "handoff without token"}:
+        saved, = first_read
+        assert (saved["question"], saved["answer_md"], saved["request_status"]) == (question, answer, "done")
+    else:
+        assert first_read == stored_before
 
 
 def _send_listbox_key(window, key_code):

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import Counter
 import math
 import sqlite3
 import time
@@ -929,11 +930,31 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
                     (entry["turn_index"], self._json_dict(entry["payload_json"])) for entry in conn.execute(
                         "SELECT turn_index,payload_json FROM turns WHERE chat_id=? ORDER BY turn_index", (owner,),
                     ))
+                agy_questions = Counter()
+                native_questions = Counter()
+                native_turns = Counter()
+                if sent_turns is not None:
+                    agy_questions.update(turn.get("question") for _, turn in rows)
+                    native_questions.update(turn.get("question") for turn in snapshot.turns)
+                    native_turns.update(turn.get("agy_native_turn_id") for turn in snapshot.turns)
                 for (index, old), new in zip(stored, snapshot.turns):
                     handoff = index == 0 and self._is_first_agy_handoff_replay(
                         snapshot.identity, old, snapshot.turns,
                     )
-                    if self._can_recover_terminal_final(snapshot.identity, old, new, agy_handoff=handoff):
+                    legacy_agy = (sent_turns is not None
+                                  and agy_questions[new.get("question")] == native_questions[new.get("question")] == 1
+                                  and native_turns[new.get("agy_native_turn_id")] == 1
+                                  and self._matches_legacy_agy_turn(snapshot.identity, expected_revision,
+                                                                   previous, old, new))
+                    can_recover = self._can_recover_terminal_final(
+                        snapshot.identity, old, new, agy_handoff=handoff,
+                    )
+                    if (can_recover and sent_turns is not None and not handoff
+                            and (agy_questions[new.get("question")] != 1
+                                 or native_questions[new.get("question")] != 1
+                                 or native_turns[new.get("agy_native_turn_id")] != 1)):
+                        can_recover = False
+                    if can_recover or legacy_agy:
                         recovered[index] = dict(old, answer_md=new["answer_md"], request_status="done",
                                                 request_error="", terminal_final_pending=False,
                                                 provider_message_id=new["provider_message_id"])
@@ -1034,7 +1055,9 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT c.*, (SELECT COUNT(*) FROM turns WHERE chat_id=c.id) turn_count FROM chats c WHERE id=?",
+                "SELECT c.*, COALESCE(s.revision,1) chat_revision, "
+                "(SELECT COUNT(*) FROM turns WHERE chat_id=c.id) turn_count "
+                "FROM chats c LEFT JOIN v2_chat_state s ON s.chat_id=c.id WHERE c.id=?",
                 (chat_id,),
             ).fetchone()
             generation = conn.execute("SELECT revision FROM v2_chat_state WHERE chat_id=?", (chat_id,)).fetchone()
@@ -1078,12 +1101,23 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
         return effective_at
 
     @staticmethod
+    def _agy_session_evidence_matches(identity: NativeSessionIdentity, stored: dict, *,
+                                      require_session: bool = False) -> bool:
+        token = stored.get("request_resume_token")
+        sessions = [session for session in (
+            stored.get("agy_session_id"), stored.get("session_id"),
+            token.get("session_id") if isinstance(token, dict) else None,
+        ) if session not in (None, "")]
+        return (bool(sessions) or not require_session) and all(
+            session == identity.session_id for session in sessions
+        )
+
+    @staticmethod
     def _agy_replay_matches(identity: NativeSessionIdentity, stored: dict, replayed: dict) -> bool:
         observed_answer = stored.get("agy_observed_message_id") or stored.get("provider_message_id")
         return (
             stored.get("terminal_notification_pair") in (None, "", identity.pair_id)
-            and stored.get("session_id") in (None, "", identity.session_id)
-            and stored.get("agy_session_id") in (None, "", identity.session_id)
+            and ChatStore._agy_session_evidence_matches(identity, stored)
             and replayed.get("session_id") == identity.session_id
             and all(stored.get(field) and stored[field] == replayed.get(field)
                     for field in ("agy_native_turn_id", "provider_user_message_id"))
@@ -1092,11 +1126,34 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
         )
 
     @staticmethod
+    def _matches_legacy_agy_turn(identity, revision, chat, stored, replayed):
+        if (stored.get("request_status") != "pending" or stored.get("model") != AGY_MODEL_ID
+                or chat.get("native_identity") != identity.chat_id
+                or chat.get("agy_session_id") != identity.session_id
+                or stored.get("terminal_notification_pair") not in (None, "", identity.pair_id)
+                or stored.get("agy_request_pair", identity.pair_id) != identity.pair_id
+                or stored.get("agy_chat_revision", revision) != revision
+                or not ChatStore._agy_session_evidence_matches(identity, stored, require_session=True)
+                or replayed.get("session_id") != identity.session_id
+                or not stored.get("question") or stored["question"] != replayed.get("question")
+                or not stored.get("_provider_request_id")
+                or str(stored.get("answer_md") or "").strip() not in {"", "正在请求..."}
+                or replayed.get("native_final_explicit") is not True or replayed.get("request_status") != "done"
+                or not replayed.get("agy_native_turn_id") or not replayed.get("provider_message_id")
+                or not str(replayed.get("answer_md") or "").strip()):
+            return False
+        return all(not stored.get(saved) or stored[saved] == replayed.get(native) for saved, native in (
+            ("agy_native_turn_id", "agy_native_turn_id"), ("provider_user_message_id", "provider_user_message_id"),
+            ("agy_observed_message_id", "provider_message_id"), ("provider_message_id", "provider_message_id"),
+        ))
+
+    @staticmethod
     def _is_first_agy_handoff_replay(identity, stored, replay):
         prompt = stored.get("agy_handoff_prompt")
         if (identity.provider != "agy" or not prompt or stored.get("request_status") != "unknown"
                 or stored.get("terminal_notification_pair") != identity.pair_id
-                or stored.get("agy_session_id") != identity.session_id):
+                or stored.get("agy_session_id") != identity.session_id
+                or not ChatStore._agy_session_evidence_matches(identity, stored)):
             return False
         first = replay[0]
         if (first.get("session_id") != identity.session_id or first.get("question") != prompt
@@ -1133,6 +1190,7 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
             return (
                 (stored.get("request_status") == "unknown"
                  or (stored.get("request_status") == "pending" and stored.get("agy_queue_claimed")))
+                and str(stored.get("answer_md") or "").strip() in {"", "正在请求..."}
                 and (agy_handoff or ChatStore._agy_replay_matches(identity, stored, replayed))
                 and replayed.get("native_final_explicit") is True
                 and replayed.get("request_status") == "done"
@@ -1191,7 +1249,9 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
     def load_chat_summary(self, chat_id: str) -> dict | None:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT c.*, (SELECT COUNT(*) FROM turns WHERE chat_id=c.id) turn_count FROM chats c WHERE id=?",
+                "SELECT c.*, COALESCE(s.revision,1) chat_revision, "
+                "(SELECT COUNT(*) FROM turns WHERE chat_id=c.id) turn_count "
+                "FROM chats c LEFT JOIN v2_chat_state s ON s.chat_id=c.id WHERE c.id=?",
                 (chat_id,),
             ).fetchone()
             return self._summary_from_row(row) if row else None
@@ -1205,9 +1265,10 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
-                SELECT c.*, COUNT(t.turn_index) AS turn_count
+                SELECT c.*, COALESCE(s.revision,1) chat_revision, COUNT(t.turn_index) AS turn_count
                 FROM chats c
                 LEFT JOIN turns t ON t.chat_id = c.id
+                LEFT JOIN v2_chat_state s ON s.chat_id=c.id
                 {ownership}
                 GROUP BY c.id
                 ORDER BY c.pinned DESC, c.updated_at DESC, c.created_at DESC
@@ -1234,9 +1295,10 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
         with self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT c.*, COUNT(t.turn_index) AS turn_count
+                SELECT c.*, COALESCE(s.revision,1) chat_revision, COUNT(t.turn_index) AS turn_count
                 FROM chats c
                 LEFT JOIN turns t ON t.chat_id = c.id
+                LEFT JOIN v2_chat_state s ON s.chat_id=c.id
                 WHERE c.id = ?
                 GROUP BY c.id
                 """,
@@ -1758,6 +1820,8 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
             "detail_panel_mode": str(row["detail_panel_mode"] or "answers"),
             "turn_count": self._int_or(row["turn_count"], 0),
         })
+        if "chat_revision" in row.keys():
+            summary["revision"] = row["chat_revision"]
         return summary
 
     def _metadata_from_row(self, row: sqlite3.Row) -> dict[str, Any]:

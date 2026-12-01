@@ -449,7 +449,7 @@ class NativeHistoryMixin:
         turns = chat.get("turns") or []
         latest = turns[-1] if turns else {}
         if (latest.get("request_status") == "pending" and not latest.get("terminal_notification_pair")
-                and not (session.identity.provider == "agy" and latest.get("agy_queue_claimed"))):
+                and session.identity.provider != "agy"):
             return 409, {}
         authority = (chat.get("id"), chat.get("updated_at"), chat.get("revision"), len(turns),
                      latest.get("request_generation"), latest.get("request_status"))
@@ -569,7 +569,10 @@ class NativeHistoryMixin:
                     self.active_turn_idx = len(self.active_session_turns) - 1
                 if (active and self.view_mode == "active") or self.view_history_id == owner:
                     if not self._navigation_quiet_active():
-                        self._render_answer_list(preserve_panel=True)
+                        if recovered and session.identity.provider == "agy" and not appended:
+                            self._refresh_answer_list_preserving_selection(refresh_execution=False, preserve_panel=True)
+                        else:
+                            self._render_answer_list(preserve_panel=True)
         if title_only:
             if prior_titles[0] != target.get("title_revision"):
                 self._upsert_history_row(owner, allow_reorder=False)

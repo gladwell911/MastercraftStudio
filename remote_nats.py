@@ -340,7 +340,7 @@ class RemoteNatsTransport:
                 # Scope attachment operations to the negotiated RPC installation and pair.
                 payload = {key: value for key, value in payload.items() if key != "_attachment_source"}
                 if "attachment_file_ids" in body_payload:
-                    for key in ("attachment_file_ids", "client_send_id", "text", "model", "model_change_mode"):
+                    for key in ("attachment_file_ids", "attachment_revision", "client_send_id", "text", "model", "model_change_mode"):
                         if key in body_payload:
                             payload.setdefault(key, body_payload[key])
                 if ("attachment_file_ids" in payload or "attachment_send_id" in payload

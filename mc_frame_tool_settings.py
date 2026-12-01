@@ -406,6 +406,8 @@ class ChatToolSettingsMixin:
 
     def _on_tool_changed(self, _event):
         tool = self._current_tool()
+        if tool != "agy":
+            self._agy_new_chat_pending = None
         chat = self._visible_codex_speed_chat()
         route = str(chat.get("model") or "")
         if tool == tool_for_route(route) and route:

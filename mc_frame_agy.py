@@ -610,21 +610,28 @@ class AgySessionsMixin:
     def _start_desktop_agy_chat(self, title: str, title_manual: bool) -> bool:
         if self._agy_new_chat_pending:
             return False
-        prior = self._visible_clear_owner()
-        self._agy_new_chat_pending = True
+        prior = self._visible_clear_owner(), self.view_mode
+        pending = {"draft": None}
+        self._agy_new_chat_pending = pending
         self.input_edit.SetFocus()
         self.SetStatusText("正在打开 AGY 项目")
 
         def finish(result, error):
-            self._agy_new_chat_pending = False
+            if self._agy_new_chat_pending is not pending:
+                if result is not None:
+                    result[0].close()
+                return
+            self._agy_new_chat_pending = None
+            if (self._visible_clear_owner(), self.view_mode) != prior or self._current_tool() != "agy":
+                if result is not None:
+                    result[0].close()
+                return
             if error:
                 self.SetStatusText(error)
                 return
             client, fields = result
             committed = False
             try:
-                if self._visible_clear_owner() != prior or self._current_tool() != "agy":
-                    return
                 self._agy_settings_catalog = fields["agy_options"]
                 fields["agy_desktop_settings"] = True
                 committed = self._on_new_chat_clicked(None, title=title, title_manual=title_manual,
@@ -637,12 +644,16 @@ class AgySessionsMixin:
                     except AgyError as exc:
                         self.SetStatusText(str(exc))
                     else:
-                        pending = self._saved_chat_tool_settings(self._current_chat_state, "agy") or {}
-                        notice = tool_settings_fallback_notice("agy", pending, self._pending_tool_settings())
+                        saved_settings = self._saved_chat_tool_settings(self._current_chat_state, "agy") or {}
+                        notice = tool_settings_fallback_notice("agy", saved_settings, self._pending_tool_settings())
                         status = f"已开始 AGY 聊天，项目目录：{cwd}"
                         self.SetStatusText(f"{status}。{notice}" if notice else status)
                         if notice:
                             self._speak_text_via_screen_reader(notice)
+                    if pending["draft"] == (
+                        self.input_edit.GetValue(), self._pending_input_attachments or [],
+                    ):
+                        self._request_question_submit(require_focus=False)
             finally:
                 if not committed:
                     client.close()
@@ -761,17 +772,22 @@ class AgySessionsMixin:
         config = dict(chat.get("agy_config") or {})
         turn = turns[turn_idx]
         settings = turn.get("tool_settings")
+        store = self.chat_store
+        saved = store.load_chat_summary(chat_id)
+        revision = max(1, int((saved or {}).get("revision") or 1))
+        if saved and revision > 1 and self._agy_chat_scope(chat) != self._agy_chat_scope(saved):
+            raise AgyError("AGY 原会话归属已变化，请重新打开聊天后发送")
+        chat["revision"] = revision
         queued_turn = dict(turn) if queued else None
         run = AgyRun(turn_idx, self._bind_provider_turn(chat_id, turn_idx), self._agy_chat_scope(chat),
                      settings or self._agy_prior_tool_settings(chat))
         if prepared_attachments is not None:
             prepared_attachments.adopt(run.scope)
         self._agy_busy[chat_id] = run
-        store = self.chat_store
         durable_scope = dict(zip(AGY_CHAT_SCOPE_FIELDS, run.scope))
-        revision = max(1, int(chat.get("revision") or 1))
         pair_id = self._read_pair_id()
-        submitted_turn = dict(turn, request_recoverable=False, request_resume_token={"session_id": session_id})
+        submitted_turn = dict(turn, request_recoverable=False, request_resume_token={"session_id": session_id},
+                              agy_chat_revision=revision, agy_request_pair=pair_id)
         if queued:
             submitted_turn.update(request_status="pending", agy_queue_claimed=True)
         else:
@@ -1149,15 +1165,20 @@ class AgySessionsMixin:
             self._defer_chat_state_save()
             if context is not None:
                 self._refresh_chat_information(chat)
+        # One ACP batch can split a long message into hundreds of public rows.
+        # Reconcile the execution list once before processing the terminal callback.
+        steps_changed = False
         for step in steps.values():
-            self._append_agy_step(chat_id, run, *step)
+            steps_changed |= self._append_agy_step(chat_id, run, *step, sync_visible=False)
+        if steps_changed:
+            self._request_execution_list_sync(chat)
 
-    def _append_agy_step(self, chat_id, run, item_id, kind, label, details):
-        self._append_execution_entry_to_chat(chat_id, {
+    def _append_agy_step(self, chat_id, run, item_id, kind, label, details, *, sync_visible=True):
+        return self._append_execution_entry_to_chat(chat_id, {
             "provider": "agy", "thread_id": run.scope[1], "turn_id": run.turn_id, "turn_idx": run.turn_idx,
             "item_id": item_id, "event_type": kind, "display_kind": kind, "list_text": label, "detail_text": details,
             "narrative_snapshot": True,
-        }, save_state=False)
+        }, save_state=False, sync_visible=sync_visible)
 
     def _handle_agy_control(self, chat, text, *, expected="", send_id="", local=False):
         run = self._agy_run_for_chat(chat)

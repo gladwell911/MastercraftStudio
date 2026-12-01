@@ -606,7 +606,7 @@ class ChatFrame(
         self.app_data_dir.mkdir(parents=True, exist_ok=True)
         self._agy_clients = {}
         self._agy_busy = {}
-        self._agy_new_chat_pending = False
+        self._agy_new_chat_pending = None
         self._agy_remote_creations = 0
         self._agy_creation_lock = threading.Lock()
         self.state_path = self.app_data_dir / APP_STATE_FILE
@@ -1326,6 +1326,9 @@ class ChatFrame(
         self._flush_pending_background_ui_updates()
 
     def _on_input_text_changed(self, event) -> None:
+        pending = self._agy_new_chat_pending
+        if pending and pending.get("draft") and self.input_edit.GetValue() != pending["draft"][0]:
+            pending["draft"] = None
         event.Skip()
 
     def _is_foreground_window(self) -> bool:

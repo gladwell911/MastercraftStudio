@@ -385,14 +385,16 @@ class ChatRequestsMixin:
             return False
         if not self.input_edit.IsEnabled() or not self.send_button.IsEnabled():
             return False
-        if getattr(self, "_agy_new_chat_pending", False) and self._current_tool() == "agy":
-            self.SetStatusText("正在打开 AGY 项目，请稍候发送")
-            return False
         raw_value = str(self.input_edit.GetValue() or "")
         if not raw_value.strip() and not list(getattr(self, "_pending_input_attachments", []) or []):
             if show_empty_warning:
                 wx.MessageBox("请输入问题，输入框内容为空", "提示", wx.OK | wx.ICON_WARNING)
             return False
+        pending_agy = getattr(self, "_agy_new_chat_pending", None)
+        if pending_agy and self._current_tool() == "agy":
+            pending_agy["draft"] = (raw_value, copy.deepcopy(self._pending_input_attachments or []))
+            self.SetStatusText("正在打开 AGY 项目，项目就绪后发送当前提交")
+            return True
         snapshot = self._capture_answer_continue_state()
         snapshot["input_selection"] = self.input_edit.GetSelection()
         self._question_submit_in_progress = True
@@ -447,6 +449,7 @@ class ChatRequestsMixin:
         if (not isinstance(target, dict) or store is None
                 or not callable(getattr(store, "begin_clear_operation", None))):
             return False
+        self._agy_new_chat_pending = None
         request_id = f"local-key-{uuid.uuid4().hex}"
         pending[owner] = request_id
         self._play_send_sound()
@@ -1104,7 +1107,7 @@ class ChatRequestsMixin:
         if (is_codex_model(resolved_model) or is_kimi_model(resolved_model)) and owner_id in getattr(self, "_native_history_reserved", ()):
             return False, "正在同步原生聊天历史，请稍后重试"
         text = str(question or "").strip()
-        if not owner_id or not resolved_model or not text:
+        if not owner_id or not resolved_model or (not text and not attachments):
             return False, "invalid archived chat submission"
         store = getattr(self, "chat_store", None)
         if getattr(self, "_chat_store_enabled", False) and store is not None:

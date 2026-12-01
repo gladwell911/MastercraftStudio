@@ -1200,9 +1200,10 @@ class ExecutionPageMixin:
         if not isinstance(steps, list):
             steps = []
             target_chat["execution_steps"] = steps
-        appended_visible = self._append_visible_execution_entry(target_chat, len(steps) - 1, steps[-1])
-        if not appended_visible and self._execution_step_targets_visible_chat_while_hidden(target_chat):
-            self._mark_execution_list_dirty()
+        if sync_visible:
+            appended_visible = self._append_visible_execution_entry(target_chat, len(steps) - 1, steps[-1])
+            if not appended_visible and self._execution_step_targets_visible_chat_while_hidden(target_chat):
+                self._mark_execution_list_dirty()
         if save_state:
             self._defer_chat_state_save()
         return True

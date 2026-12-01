@@ -12,8 +12,9 @@ import uuid
 import wx
 from contextlib import nullcontext
 from agy_acp import AGY_CHAT_FIELDS, AGY_MODEL_ID
+from chat_client import DoubaoError
 from chat_store import is_mc_owned_chat
-from native_history import CODEX_STORAGE_FIELDS, NATIVE_CHAT_FIELDS, allows_final_notification
+from native_history import AGY_CLEAR_BINDING_FIELDS, CODEX_STORAGE_FIELDS, NATIVE_CHAT_FIELDS, allows_final_notification
 from codex_client import (
     DEFAULT_CODEX_APPROVAL_MODE,
     DESKTOP_DEFAULT_CODEX_APPROVAL_MODE,
@@ -221,6 +222,7 @@ class ChatHistoryMixin:
             "title_source": str(state.get("title_source") or ("manual" if title_manual else "default")),
             "title_updated_at": float(state.get("title_updated_at") or state.get("updated_at") or now),
             "title_revision": int(state.get("title_revision") or 1),
+            "revision": int(state.get("revision") or 1),
             "model": self._model_for_chat_selection(state) or STARTUP_DEFAULT_MODEL_ID,
             "created_at": float(state.get("created_at") or self.active_session_started_at or now),
             "updated_at": float(state.get("updated_at") or now),
@@ -577,6 +579,8 @@ class ChatHistoryMixin:
         # without invalidating references held by event handlers or the history UI.
         for key, value in loaded.items():
             chat.setdefault(key, value)
+        if "revision" in loaded:
+            chat["revision"] = loaded["revision"]
         if not isinstance(turns, list):
             chat["turns"] = loaded.get("turns", [])
         self._prune_kimi_interaction_errors(chat)
@@ -651,10 +655,12 @@ class ChatHistoryMixin:
                 current = self._current_chat_state if isinstance(self._current_chat_state, dict) else {}
                 merged = copy.deepcopy(summary)
                 merged.update(current)
-                for field in (*NATIVE_CHAT_FIELDS, *NATIVE_USAGE_FIELDS, *CODEX_QUOTA_FIELDS, "kimi_session_id",
+                for field in ("revision", *AGY_CHAT_FIELDS, *NATIVE_CHAT_FIELDS, *NATIVE_USAGE_FIELDS, *CODEX_QUOTA_FIELDS, "kimi_session_id",
                               "chat_tool_settings", "codex_service_tier"):
                     if field in summary:
                         merged[field] = copy.deepcopy(summary[field])
+                    elif summary.get("model") == AGY_MODEL_ID and field in AGY_CLEAR_BINDING_FIELDS:
+                        merged.pop(field, None)
                 merged["id"] = self.active_chat_id
                 merged["turns"] = self.active_session_turns
                 # Store metadata is the durable owner record.  A stale global
@@ -1088,7 +1094,7 @@ class ChatHistoryMixin:
         if question:
             self._schedule_first_question_auto_title(chat["id"], question)
 
-    def _agy_first_question_title_scope(self, chat):
+    def _first_question_title_scope(self, chat):
         owner = chat["id"]
         if self._clear_pending_for(owner):
             return None
@@ -1099,7 +1105,7 @@ class ChatHistoryMixin:
                               and str(turn.get("question") or "").strip()), {})
             else:
                 first = self.chat_store.load_first_question_identity(owner)
-            operation = self.chat_store.get_clear_reconciliation_authority(owner).get("clear_operation") or {}
+            revision = max(1, self.chat_store.get_clear_reconciliation_authority(owner)["revision"])
         except (OSError, sqlite3.Error):
             return None
         question = str(first.get("question") or "").strip()
@@ -1108,22 +1114,24 @@ class ChatHistoryMixin:
         identity = first.get("_provider_request_id") or first.get("canonical_turn_id") or (
             first.get("question_order"), first.get("created_at"),
         )
-        return operation.get("revision", 0), identity, question
+        return revision, identity, question
 
     def _generate_first_question_title(self, question: str, *, require_chinese: bool = False) -> str:
         prompt = str(question or "").strip()
         if not prompt:
             return ""
-        for _ in range(3):
+        for attempt in range(3):
             try:
                 client = bindings.app.ChatClient(
-                    api_key=bindings.app.openrouter_api_key_for_app(),
+                    api_key="",
                     model="doubao-2.0-mini",
                     timeout=15,
                 )
                 title = client.generate_chat_title(prompt).strip()[:40]
-            except Exception:
-                title = ""
+            except DoubaoError as exc:
+                if not exc.retryable or attempt == 2:
+                    raise
+                continue
             if title:
                 compact = self._compact_first_question_title(title, 12)
                 if re.search(r"(?:是一个|是一种|是指|指的是)", compact):
@@ -1134,8 +1142,8 @@ class ChatHistoryMixin:
         return ""
 
     def _apply_generated_first_question_title(
-        self, chat_id: str, question: str, title: str, expected_title_revision: int, *, agy_scope=None
-    ) -> None:
+        self, chat_id: str, question: str, title: str, expected_title_revision: int, *, question_scope=None
+    ) -> bool | None:
         resolved_chat_id = str(chat_id or "").strip()
         if not resolved_chat_id or not title:
             return
@@ -1154,9 +1162,9 @@ class ChatHistoryMixin:
             return
         if not self._needs_first_question_title(chat, question):
             return
-        if chat.get("model") == AGY_MODEL_ID:
-            if agy_scope is None or self._agy_first_question_title_scope(chat) != agy_scope:
-                return
+        if ((question_scope is not None and self._first_question_title_scope(chat) != question_scope)
+                or (chat.get("model") == AGY_MODEL_ID and question_scope is None)):
+            return
         if not self._compact_first_question_title(question, 120):
             return
         title_fields = (
@@ -1183,7 +1191,7 @@ class ChatHistoryMixin:
             ):
                 raise RuntimeError("Generated title cannot be durably committed")
             store.upsert_chat(persisted)
-            committed = (store.load_chat_summary(resolved_chat_id) if agy_scope is not None
+            committed = (store.load_chat_summary(resolved_chat_id) if chat.get("model") == AGY_MODEL_ID
                          else store.load_chat(resolved_chat_id, include_execution_steps=False))
             if (
                 not isinstance(committed, dict)
@@ -1195,19 +1203,25 @@ class ChatHistoryMixin:
                 raise RuntimeError("Generated title durable commit could not be confirmed")
         except Exception:
             rollback_generated_title()
-            if agy_scope is not None:
-                _LOG.warning("AGY generated title could not be committed for chat %s", resolved_chat_id)
+            _LOG.warning("Generated title could not be committed for chat %s", resolved_chat_id)
             try:
                 if callable(getattr(store, "upsert_chat", None)):
                     store.upsert_chat(self._slim_active_chat_state() if chat is self._current_chat_state else chat)
             except Exception:
                 pass
-            return
+            return False
         self._upsert_history_row(resolved_chat_id, allow_reorder=False)
         if chat.get("agy_session_id"):
             self._push_remote_title_changed(chat)
         else:
             self._push_remote_history_changed(resolved_chat_id)
+        return True
+
+    def _report_first_question_title_error(self, chat_id, message):
+        status = f"自动命名：{message}"
+        if self._visible_clear_owner() == chat_id:
+            self.SetStatusText(status)
+        self._broadcast_remote_event({"type": "status", "chat_id": chat_id, "text": status})
 
     def _schedule_first_question_auto_title(self, chat_id: str, question: str) -> None:
         resolved_chat_id = str(chat_id or self.active_chat_id or self.current_chat_id or "").strip()
@@ -1223,11 +1237,11 @@ class ChatHistoryMixin:
         if not self._needs_first_question_title(chat, normalized_question):
             return
         is_agy = chat.get("model") == AGY_MODEL_ID
-        scope = self._agy_first_question_title_scope(chat) if is_agy else None
+        scope = self._first_question_title_scope(chat)
         if is_agy and (scope is None or scope[2] != normalized_question):
             return
-        job = (resolved_chat_id, scope) if is_agy else resolved_chat_id
-        title_scope = {"agy_scope": scope} if is_agy else {}
+        job = resolved_chat_id, scope
+        title_scope = {"question_scope": scope} if scope is not None else {}
         expected_title_revision = int(chat.get("title_revision") or 0)
         command_title = self._cd_command_title(normalized_question)
         if command_title:
@@ -1242,20 +1256,32 @@ class ChatHistoryMixin:
             return
         self._first_question_title_jobs.add(job)
 
-        def _finish(title: str) -> None:
+        def _finish(title: str, error: str) -> None:
             self._first_question_title_jobs.discard(job)
-            if is_agy and not title:
-                _LOG.warning("AGY Chinese title generation did not return a usable title for chat %s", resolved_chat_id)
-            self._apply_generated_first_question_title(
+            owner = (self._current_chat_state if resolved_chat_id in {self.active_chat_id, self.current_chat_id}
+                     else self._find_archived_chat(resolved_chat_id))
+            if (not owner or owner.get("title_revision") != expected_title_revision
+                    or (scope is not None and self._first_question_title_scope(owner) != scope)):
+                return
+            if not title:
+                self._report_first_question_title_error(resolved_chat_id, error or "豆包未返回可用标题")
+                return
+            saved = self._apply_generated_first_question_title(
                 resolved_chat_id, normalized_question, title, expected_title_revision, **title_scope,
             )
+            if saved is False and self._apply_generated_first_question_title(
+                resolved_chat_id, normalized_question, title, expected_title_revision, **title_scope,
+            ) is False:
+                self._report_first_question_title_error(resolved_chat_id, "标题保存失败")
 
         def _worker() -> None:
-            if is_agy:
-                title = self._generate_first_question_title(normalized_question, require_chinese=True)
+            try:
+                title = (self._generate_first_question_title(normalized_question, require_chinese=True)
+                         if is_agy else self._generate_first_question_title(normalized_question))
+            except DoubaoError as exc:
+                bindings.app.wx_call_after_if_alive(_finish, "", str(exc))
             else:
-                title = self._generate_first_question_title(normalized_question)
-            bindings.app.wx_call_after_if_alive(_finish, title)
+                bindings.app.wx_call_after_if_alive(_finish, title, "")
 
         bindings.app.threading.Thread(target=_worker, daemon=True).start()
 
@@ -1593,6 +1619,7 @@ class ChatHistoryMixin:
         flush_before_archive: bool = True,
         refresh_lifecycle_after_archive: bool = True,
     ):
+        self._agy_new_chat_pending = None
         if flush_before_archive:
             self._flush_chat_state_save()
         owner_id = str(self.active_chat_id or self.current_chat_id or (self._current_chat_state or {}).get("id") or "").strip()
@@ -1631,6 +1658,7 @@ class ChatHistoryMixin:
             "title_source": str(self._current_chat_state.get("title_source") or ("manual" if title_manual else "default")),
             "title_updated_at": float(self._current_chat_state.get("title_updated_at") or bindings.app.time.time()),
             "title_revision": int(self._current_chat_state.get("title_revision") or 1),
+            "revision": int(self._current_chat_state.get("revision") or 1),
             "pinned": False,
             "model": model_snapshot,
             "created_at": created,
@@ -2003,6 +2031,8 @@ class ChatHistoryMixin:
             self._chat_navigation_history_selection_deferred = False
             self._cancel_chat_navigation_focus()
         self._flush_relevant_execution_deltas_for_switch()
+        if selected_id != self._visible_clear_owner():
+            self._agy_new_chat_pending = None
         current_state_id = (
             str((self._current_chat_state or {}).get("id") or "").strip()
             if isinstance(getattr(self, "_current_chat_state", None), dict)
@@ -2063,6 +2093,8 @@ class ChatHistoryMixin:
         return self._show_history_chat(chat_id, focus_answer_list=focus_answer_list)
 
     def _enter_active_view(self, *, focus_answer_list: bool = False, keep_history_id=None) -> None:
+        if self.view_mode != "active":
+            self._agy_new_chat_pending = None
         self.view_mode = "active"
         self.view_history_id = None
         self._render_answer_list()

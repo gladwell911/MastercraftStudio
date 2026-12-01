@@ -3,13 +3,19 @@ import sys
 import time
 from threading import Event
 
+import pytest
 import wx
 
+from agy_acp import AgyError
 from remote_nats import RemoteNatsTransport
 
 
+@pytest.mark.parametrize("scenario", [
+    "submit", "typing", "failure", "changed", "resubmit",
+    "attachments changed", "attachments resubmit", "attachment picker", "leave",
+])
 def test_desktop_agy_new_chat_holds_send_and_keeps_display_and_native_titles(
-        frame, tmp_path, monkeypatch, wait_for_wx):
+        frame, tmp_path, monkeypatch, wait_for_wx, scenario):
     class AgyClient:
         session_id = "native-new"
         options = []
@@ -28,10 +34,14 @@ def test_desktop_agy_new_chat_holds_send_and_keeps_display_and_native_titles(
 
     preparing, release = Event(), Event()
     client = AgyClient()
+    finished = Event()
 
     def open_client(_cwd):
         preparing.set()
         assert release.wait(5)
+        finished.set()
+        if scenario == "failure":
+            raise AgyError("synthetic workspace error")
         return client
 
     def click(button):
@@ -42,10 +52,24 @@ def test_desktop_agy_new_chat_holds_send_and_keeps_display_and_native_titles(
     frame.Show()
     assert frame._on_new_chat_clicked(None, title="旧桌面聊天", title_manual=True)
     old_owner = frame.active_chat_id
+    if scenario == "leave":
+        assert frame._on_new_chat_clicked(None, title="另一聊天", title_manual=True)
+        other_owner = frame.active_chat_id
+        assert frame._show_history_chat(old_owner, focus_answer_list=False)
     monkeypatch.setattr(frame, "_workspace_dir_for_codex", lambda: str(tmp_path))
     monkeypatch.setattr(frame, "_open_agy_client", open_client)
     submissions = []
-    monkeypatch.setattr(frame, "_submit_question", lambda *args, **kwargs: submissions.append((args, kwargs)))
+
+    def submit(question, *, source):
+        attachments = list(frame._pending_input_attachments)
+        submissions.append((frame.active_chat_id, question, source, attachments))
+        frame.active_session_turns.append({"question": question, "model": "agy/main"})
+        frame._pending_input_attachments.clear()
+        frame._mark_chat_turns_dirty(start_index=0)
+        frame.input_edit.ChangeValue("")
+        return True, ""
+
+    monkeypatch.setattr(frame, "_submit_question", submit)
     frame.tool_combo.SetSelection(frame.tool_combo.setting_ids.index("agy"))
     frame._tool_route = "agy/main"
     frame.new_chat_button.SetFocus()
@@ -54,21 +78,71 @@ def test_desktop_agy_new_chat_holds_send_and_keeps_display_and_native_titles(
         click(frame.new_chat_button)
         wait_for_wx(preparing.is_set, "AGY workspace preparation")
         assert frame.input_edit.HasFocus()
-        assert frame.active_chat_id == old_owner
+        prior_owner = frame.active_chat_id
         draft = "在新聊天准备时输入的草稿"
         frame.input_edit.SetValue(draft)
-        click(frame.send_button)
+        attachments = []
+        if scenario.startswith("attachments"):
+            frame._pending_input_attachments = [{"path": "original.txt"}]
+        if scenario == "attachment picker":
+            attachment = tmp_path / "selected.txt"
+            attachment.write_text("Selected file", encoding="utf-8")
+
+            class FileDialog:
+                def ShowModal(self):
+                    return wx.ID_OK
+
+                def GetPaths(self):
+                    return [str(attachment)]
+
+                def Destroy(self):
+                    pass
+
+            monkeypatch.setattr(wx, "FileDialog", lambda *args, **kwargs: FileDialog())
+            assert frame._load_chat_attachments_via_dialog()
+            draft = frame.input_edit.GetValue()
+            attachments = list(frame._pending_input_attachments)
+            assert [item["path"] for item in attachments] == [str(attachment)]
+        elif scenario != "typing":
+            assert frame._trigger_send()
+            assert frame._trigger_send()
+            click(frame.send_button)
+            assert "项目就绪后发送" in frame.GetStatusBar().GetStatusText()
         assert frame.input_edit.GetValue() == draft
         assert frame.input_edit.HasFocus()
-        assert "请稍候发送" in frame.GetStatusBar().GetStatusText()
         assert submissions == []
         assert frame.chat_store.load_turns(old_owner) == []
 
+        if scenario in {"changed", "resubmit"}:
+            draft += "，后来修改"
+            frame.input_edit.SetValue(draft)
+        if scenario.startswith("attachments"):
+            attachments = [{"path": "replacement.txt"}]
+            frame._pending_input_attachments = attachments.copy()
+        if scenario in {"resubmit", "attachments resubmit"}:
+            click(frame.send_button)
+        if scenario == "leave":
+            assert frame._show_history_chat(other_owner, focus_answer_list=False)
         release.set()
-        wait_for_wx(lambda: not frame._agy_new_chat_pending, "AGY chat creation")
+        wait_for_wx(lambda: finished.is_set() and not frame._agy_new_chat_pending, "AGY chat creation")
         owner = frame.active_chat_id
-        assert owner != old_owner
-        assert frame.input_edit.GetValue() == draft
+        if scenario in {"failure", "leave"}:
+            assert owner == prior_owner
+            assert frame.input_edit.GetValue() == draft
+            assert not submissions
+            assert frame.chat_store.load_turns(old_owner) == []
+            return
+        assert owner != prior_owner
+        frame._flush_chat_state_save()
+        if scenario in {"submit", "resubmit", "attachments resubmit", "attachment picker"}:
+            assert submissions == [(owner, draft, "local", attachments)]
+            assert frame.input_edit.GetValue() == ""
+            assert [turn["question"] for turn in frame.chat_store.load_turns(owner)] == [draft]
+        else:
+            assert submissions == []
+            assert frame.input_edit.GetValue() == draft
+            assert frame._pending_input_attachments == attachments
+            assert frame.chat_store.load_turns(owner) == []
         assert frame.input_edit.HasFocus()
         client.on_session_info(client.session_id, {"title": "AGY 原生项目标题"})
         wait_for_wx(lambda: frame.chat_store.load_chat_summary(owner).get("native_title") == "AGY 原生项目标题",

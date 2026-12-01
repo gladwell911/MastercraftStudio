@@ -174,6 +174,7 @@ def test_doubao_model_detection_and_mapping():
 
 
 def test_doubao_stream_chat_uses_ark_request_and_skips_web_detection(monkeypatch):
+    monkeypatch.setenv("ARK_API_KEY", "synthetic-ark-key")
     client = ChatClient(api_key="ignored", model="doubao-2.0-pro")
     seen = {}
     deltas = []
@@ -206,7 +207,7 @@ def test_doubao_stream_chat_uses_ark_request_and_skips_web_detection(monkeypatch
     assert out == "你好"
     assert deltas == ["你", "好"]
     assert seen["url"] == f"{chat_client.DOUBAO_BASE_URL}{chat_client.CHAT_COMPLETIONS_PATH}"
-    assert seen["headers"]["Authorization"] == f"Bearer {chat_client.DOUBAO_API_KEY}"
+    assert seen["headers"]["Authorization"] == "Bearer synthetic-ark-key"
     assert seen["json"]["model"] == "doubao-seed-2-0-pro-260215"
     assert seen["json"]["messages"][1] == {"role": "user", "content": "Q1"}
     assert seen["json"]["messages"][-1] == {"role": "user", "content": "测试问题"}
@@ -214,6 +215,7 @@ def test_doubao_stream_chat_uses_ark_request_and_skips_web_detection(monkeypatch
 
 
 def test_doubao_stream_chat_raises_for_unauthorized(monkeypatch):
+    monkeypatch.setenv("ARK_API_KEY", "synthetic-ark-key")
     client = ChatClient(api_key="ignored", model="doubao-2.0-lite")
     monkeypatch.setattr(
         chat_client.requests,
@@ -221,11 +223,12 @@ def test_doubao_stream_chat_raises_for_unauthorized(monkeypatch):
         lambda *args, **kwargs: _DummyStreamResponse(status_code=401, json_data={"error": {"message": "bad key"}}),
     )
 
-    with pytest.raises(RuntimeError, match="401 未授权。请检查豆包 API Key"):
+    with pytest.raises(RuntimeError, match="401 未授权，ARK_API_KEY 无效或未启用"):
         client.stream_chat("测试", lambda _delta: None)
 
 
 def test_doubao_stream_chat_raises_for_timeout(monkeypatch):
+    monkeypatch.setenv("ARK_API_KEY", "synthetic-ark-key")
     client = ChatClient(api_key="ignored", model="doubao-2.0-mini")
 
     def raise_timeout(*args, **kwargs):
@@ -238,6 +241,7 @@ def test_doubao_stream_chat_raises_for_timeout(monkeypatch):
 
 
 def test_doubao_stream_chat_raises_for_network_error(monkeypatch):
+    monkeypatch.setenv("ARK_API_KEY", "synthetic-ark-key")
     client = ChatClient(api_key="ignored", model="doubao-2.0-mini")
 
     def raise_error(*args, **kwargs):
@@ -250,8 +254,37 @@ def test_doubao_stream_chat_raises_for_network_error(monkeypatch):
 
 
 def test_doubao_stream_chat_raises_for_empty_response(monkeypatch):
+    monkeypatch.setenv("ARK_API_KEY", "synthetic-ark-key")
     client = ChatClient(api_key="ignored", model="doubao-2.0-mini")
     monkeypatch.setattr(chat_client.requests, "post", lambda *args, **kwargs: _DummyStreamResponse(lines=[b"data: [DONE]"]))
 
     with pytest.raises(RuntimeError, match="豆包未返回任何内容"):
         client.stream_chat("测试", lambda _delta: None)
+
+
+@pytest.mark.parametrize("status,code,description,retryable", [
+    (401, "AuthenticationError", "未授权", False),
+    (403, "AccountOverdueError", "账户欠费", False),
+    (403, "AccessDenied", "访问被拒绝", False),
+    (429, "RateLimitExceeded", "HTTP 429", True),
+    (503, "ServiceUnavailable", "HTTP 503", True),
+])
+def test_doubao_title_classifies_provider_response_without_exposing_body(
+        monkeypatch, status, code, description, retryable):
+    monkeypatch.setenv("ARK_API_KEY", "synthetic-ark-key")
+    monkeypatch.setattr(chat_client.requests, "post", lambda *_args, **_kwargs:
+                        _DummyStreamResponse(status_code=status, json_data={
+                            "error": {"code": code, "message": "synthetic-ark-key"}}))
+    with pytest.raises(chat_client.DoubaoError, match=description) as error:
+        ChatClient(api_key="ignored", model="doubao-2.0-mini").generate_chat_title("测试")
+    assert "synthetic-ark-key" not in str(error.value)
+    assert error.value.retryable is retryable
+
+
+def test_doubao_title_requires_private_environment_key(monkeypatch):
+    monkeypatch.delenv("ARK_API_KEY", raising=False)
+    def unexpected_request(*_args, **_kwargs):
+        pytest.fail("A missing key should not make an HTTP request")
+    monkeypatch.setattr(chat_client.requests, "post", unexpected_request)
+    with pytest.raises(chat_client.DoubaoError, match="未配置 ARK_API_KEY"):
+        ChatClient(api_key="no-fallback", model="doubao-2.0-mini").generate_chat_title("测试")

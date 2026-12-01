@@ -330,14 +330,17 @@ class AnswersMixin:
         row_ids = unique_ids
         return self.answer_list_model.replace_visible_page(list(zip(row_ids, rows)), selected_id=selected_id)
 
-    def _refresh_answer_list_preserving_selection(self, refresh_execution: bool = True) -> None:
+    def _refresh_answer_list_preserving_selection(self, refresh_execution: bool = True, *, preserve_panel=False) -> None:
         if getattr(self, "_chat_navigation_answer_rows_deferred", False):
             return
         selected_meta = None
         idx = self.answer_list.GetSelection() if hasattr(self, "answer_list") else wx.NOT_FOUND
         if idx != wx.NOT_FOUND and 0 <= idx < len(self.answer_meta):
             selected_meta = self.answer_meta[idx]
-        self._render_answer_list_compat(refresh_execution=refresh_execution)
+        if preserve_panel:
+            self._render_answer_list(refresh_execution=False, preserve_panel=True)
+        else:
+            self._render_answer_list_compat(refresh_execution=refresh_execution)
         if selected_meta is None:
             return
         for new_idx, meta in enumerate(self.answer_meta):
@@ -348,7 +351,7 @@ class AnswersMixin:
                 if selected_meta[0] == "time":
                     matched = meta[0] == "time" and self._answer_row_id(meta) == self._answer_row_id(selected_meta)
             else:
-                matched = meta == selected_meta
+                matched = self._answer_row_id(meta) == self._answer_row_id(selected_meta)
             if matched:
                 if self.answer_list.GetSelection() != new_idx:
                     self.answer_list.SetSelection(new_idx)
@@ -376,7 +379,7 @@ class AnswersMixin:
         return None
 
     def _render_answer_list(self, refresh_execution: bool = True, *, preserve_panel=False, select_latest_message=False):
-        if preserve_panel and self.execution_list.IsShown():
+        if preserve_panel and refresh_execution and self.execution_list.IsShown():
             self._show_execution_loading_for_new_owner()
             self._render_execution_list(force=True)
         if getattr(self, "_chat_navigation_answer_rows_deferred", False):
@@ -1067,6 +1070,9 @@ class AnswersMixin:
         if should_play_finish_sound and used_model != AGY_MODEL_ID:
             self._play_finish_sound()
         focus_answer = False
+        if (used_model == AGY_MODEL_ID and not err and not result_unknown
+                and self.view_mode == "history" and self.view_history_id == resolved_chat_id):
+            self._refresh_answer_list_preserving_selection(refresh_execution=False, preserve_panel=True)
         if should_render and self.view_mode == "active":
             turn = target_turns[turn_idx] if 0 <= turn_idx < len(target_turns) else {}
             self._schedule_accepted_answer_refresh(resolved_chat_id, turn)

@@ -189,7 +189,7 @@ class FileManagerMixin:
         if isinstance(body, dict):
             if "attachment_send_id" not in payload:
                 return dict(body)
-            attachment_fields = ("attachment_send_id", "attachment_upload_id", "file_id",
+            attachment_fields = ("attachment_send_id", "attachment_upload_id", "attachment_revision", "file_id",
                                  "name", "size_bytes", "transferred_bytes")
             return {**{key: payload[key] for key in attachment_fields if key in payload}, **body}
         return {key: value for key, value in dict(payload or {}).items() if key not in {"type", "id", "event_id", "chat_id", "device_id", "created_at"}}
@@ -393,7 +393,7 @@ class FileManagerMixin:
         existing = self.file_library.get_record(file_id) if file_id else None
         if existing is not None and existing.attachment_scope:
             scope = self._remote_attachment_scope(payload, str(body.get("attachment_send_id") or ""))
-            if scope != existing.attachment_scope:
+            if scope != existing.attachment_scope or body.get("attachment_revision", scope[-1]) != scope[-1]:
                 return 403, {"accepted": False, "error": "attachment_owner_mismatch"}
             if command_type == "file_complete":
                 if (type(body.get("size_bytes")) is not int or body["size_bytes"] != existing.size_bytes
@@ -589,6 +589,8 @@ class FileManagerMixin:
                 upload_id = str(body.get("attachment_upload_id") or "").strip()
                 if not attachment_scope or not upload_id or len(upload_id) > 180:
                     return 403, {"accepted": False, "error": "attachment_owner_mismatch"}
+                if body.get("attachment_revision", attachment_scope[-1]) != attachment_scope[-1]:
+                    return 409, {"accepted": False, "error": "attachment_send_expired"}
                 if (size < 0 or len(name) > 240 or name.endswith((".", " "))
                         or Path(name).is_reserved()
                         or any(ord(ch) < 32 or ch in '<>:"/\\|?*' for ch in name)):
@@ -605,7 +607,8 @@ class FileManagerMixin:
                     if candidate.attachment_original_name != name or candidate.size_bytes != size:
                         return 409, {"accepted": False, "error": "attachment_upload_conflict"}
                     if self._resolve_remote_chat_attachments([candidate.id], attachment_scope, require_confirmation=False):
-                        return 200, {"accepted": True, "file_id": candidate.id, "upload_url": ""}
+                        return 200, {"accepted": True, "file_id": candidate.id, "upload_url": "",
+                                     "attachment_revision": attachment_scope[-1]}
                     if candidate.status == FileTransferStatus.ACCEPTED and candidate.size_bytes == size:
                         record = candidate
                         break
@@ -620,7 +623,11 @@ class FileManagerMixin:
             if attachment_scope and not upload_url:
                 return 503, {"accepted": False, "error": "attachment_upload_unavailable"}
             self._refresh_file_manager_if_visible(selected_id=record.id)
-            return 200, {"accepted": True, "file_id": record.id, "name": record.name, "size_bytes": record.size_bytes, "upload_url": upload_url}
+            response = {"accepted": True, "file_id": record.id, "name": record.name,
+                        "size_bytes": record.size_bytes, "upload_url": upload_url}
+            if attachment_scope:
+                response["attachment_revision"] = attachment_scope[-1]
+            return 200, response
         return 404, {"accepted": False, "error": "unknown_file_command"}
 
     def _apply_file_transfer_control_state(
@@ -1061,7 +1068,10 @@ class FileManagerMixin:
         if not attachments:
             return False
         self._pending_input_attachments = []
-        self._queue_input_attachments(attachments, update_input=False)
+        pending_agy = bool(self._agy_new_chat_pending) and self._current_tool() == "agy"
+        self._queue_input_attachments(attachments, update_input=pending_agy)
+        if pending_agy:
+            return self._request_question_submit(require_focus=False)
         chat, _, _ = self._chat_target_for_request(self._visible_clear_owner())
         question = self.input_edit.GetValue() if (chat or {}).get("model") == AGY_MODEL_ID else ""
         ok, message = self._submit_question(question, source="local")

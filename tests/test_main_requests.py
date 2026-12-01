@@ -817,17 +817,23 @@ def test_submit_question_schedules_revision_fenced_title_generation(frame, monke
     monkeypatch.setattr(frame, "_refresh_openclaw_sync_lifecycle", lambda force_replay=False: None)
     monkeypatch.setattr(frame, "_play_send_sound", lambda: None)
     monkeypatch.setattr(frame, "_save_state", lambda: None)
+    monkeypatch.setattr(frame, "_launch_generic_worker", lambda *_args: True)
+    monkeypatch.setattr(frame, "_generate_first_question_title", lambda _question: "安卓测试方案")
+    monkeypatch.setattr(main, "wx_call_after_if_alive", lambda callback, *args: callback(*args))
+    frame.active_chat_id = frame.current_chat_id = "chat-current"
     frame.active_session_turns = []
     frame._current_chat_state = {"id": "chat-current", "title": "新聊天", "title_manual": False, "turns": frame.active_session_turns}
+    frame.chat_store.upsert_chat(frame._slim_active_chat_state())
+    workers = []
 
     class _NoOpThread:
-        def __init__(self, target=None, args=(), kwargs=None, daemon=None):
+        def __init__(self, target=None, args=(), kwargs=None, daemon=None, name=None):
             self._target = target
-            self._args = args
-            self._kwargs = kwargs or {}
+            self._name = name
 
         def start(self):
-            return None
+            if self._name is None:
+                workers.append(self._target)
 
     monkeypatch.setattr(main.threading, "Thread", _NoOpThread)
 
@@ -836,7 +842,9 @@ def test_submit_question_schedules_revision_fenced_title_generation(frame, monke
     assert ok is True
     assert message == ""
     assert frame._is_default_chat_title(frame._current_chat_state["title"])
-    assert frame._current_chat_state.get("first_question_auto_title_scheduled") is True
+    worker, = workers
+    worker()
+    assert frame.chat_store.load_chat("chat-current")["title"] == "安卓测试方案"
 
 
 def test_provider_rejection_does_not_schedule_title_and_accepted_retry_does(frame, monkeypatch):
@@ -902,7 +910,7 @@ def test_submit_question_keeps_placeholder_until_generated_title_arrives(frame, 
     frame._current_chat_state = {}
 
     class _NoOpThread:
-        def __init__(self, target=None, args=(), kwargs=None, daemon=None):
+        def __init__(self, target=None, args=(), kwargs=None, daemon=None, name=None):
             self._target = target
             self._args = args
             self._kwargs = kwargs or {}

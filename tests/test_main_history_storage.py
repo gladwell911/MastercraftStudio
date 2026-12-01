@@ -2,7 +2,9 @@ import copy
 import json
 import main
 import pytest
+import requests
 import sqlite3
+import sys
 import time
 import wx
 from main_test_support import _prepare_switched_chat_final, _switched_chat_final_event
@@ -989,7 +991,7 @@ def test_generated_title_transient_persist_failure_resets_schedule_and_retry_suc
     frame._current_chat_state.update(
         {"id": "chat-retry", "title": "新聊天", "title_manual": False, "title_source": "default",
          "title_revision": 1, "title_updated_at": 1.0, "created_at": 1.0, "updated_at": 1.0,
-         "model": "codex/main", "turns": [], "first_question_auto_title_scheduled": True}
+         "model": "codex/main", "turns": []}
     )
     frame.chat_store.upsert_chat(frame._slim_active_chat_state())
     real_upsert = frame.chat_store.upsert_chat
@@ -1004,7 +1006,7 @@ def test_generated_title_transient_persist_failure_resets_schedule_and_retry_suc
     monkeypatch.setattr(frame.chat_store, "upsert_chat", fail_auto)
     frame._apply_generated_first_question_title("chat-retry", "question", "generated", 1)
     assert frame._current_chat_state["title"] == "新聊天"
-    assert frame._current_chat_state["first_question_auto_title_scheduled"] is False
+    assert frame.chat_store.load_chat("chat-retry")["title"] == "新聊天"
     assert published == []
 
     monkeypatch.setattr(frame.chat_store, "upsert_chat", real_upsert)
@@ -1014,13 +1016,65 @@ def test_generated_title_transient_persist_failure_resets_schedule_and_retry_suc
     assert len(published) == 1
 
 
+@pytest.mark.parametrize("recursive", [False, True])
+def test_first_question_title_malformed_ark_responses_release_job_and_allow_retry(
+    frame, monkeypatch, wait_for_wx, recursive,
+):
+    owner = "malformed-title"
+    frame.active_chat_id = frame.current_chat_id = owner
+    frame._current_chat_state.update(
+        id=owner, title="新聊天", title_manual=False, title_source="default",
+        title_revision=1, model="codex/main",
+    )
+    frame.chat_store.upsert_chat(frame._slim_active_chat_state())
+    monkeypatch.setenv("ARK_API_KEY", "synthetic-key")
+    malformed = [
+        b'{"choices": [{"message": null}]}',
+        b'{"choices": [{"message": {"content": ["synthetic-key"]}}]}',
+        b'{"choices": synthetic-key}',
+    ]
+    if recursive:
+        depth = sys.getrecursionlimit() + 100
+        malformed = [b'[' * depth + b'"synthetic-key"' + b']' * depth] * 3
+    bodies = iter([
+        *malformed,
+        json.dumps({"choices": [{"message": {"content": "水果推荐"}}]}).encode(),
+    ])
+    requests_made = []
+    published_titles = []
+
+    def post(*_args, **_kwargs):
+        body = next(bodies)
+        requests_made.append(body)
+        response = requests.Response()
+        response.status_code = 200
+        response._content = body
+        return response
+
+    monkeypatch.setattr(requests, "post", post)
+    monkeypatch.setattr(frame, "_push_remote_history_changed", lambda _owner:
+                        published_titles.append(frame.chat_store.load_chat_summary(owner)["title"]))
+    frame._schedule_first_question_auto_title(owner, "推荐水果")
+    wait_for_wx(lambda: not frame._first_question_title_jobs, "failed title job released")
+    status = frame.GetStatusBar().GetStatusText()
+    assert "豆包标题响应格式无效" in status and "重试" in status and "synthetic-key" not in status
+    assert len(requests_made) == 3
+    assert frame.chat_store.load_chat_summary(owner)["title"] == "新聊天"
+    assert not published_titles
+    frame._schedule_first_question_auto_title(owner, "推荐水果")
+    wait_for_wx(lambda: not frame._first_question_title_jobs, "successful title job released")
+    assert len(requests_made) == 4
+    assert frame.chat_store.load_chat_summary(owner)["title"] == "水果推荐"
+    assert published_titles == ["水果推荐"]
+
+
 def test_generated_title_mismatched_reload_is_silent_and_retryable(frame, monkeypatch):
     frame._chat_store_enabled = True
     frame.active_chat_id = frame.current_chat_id = "chat-mismatch"
     frame._current_chat_state.update(
         {"id": "chat-mismatch", "title": "新聊天", "title_manual": False, "title_source": "default",
          "title_revision": 1, "title_updated_at": 1.0, "created_at": 1.0, "updated_at": 1.0,
-         "model": "codex/main", "turns": [], "first_question_auto_title_scheduled": True}
+         "model": "codex/main", "turns": []}
     )
     frame.chat_store.upsert_chat(frame._slim_active_chat_state())
     real_load = frame.chat_store.load_chat
@@ -1030,10 +1084,10 @@ def test_generated_title_mismatched_reload_is_silent_and_retryable(frame, monkey
 
     frame._apply_generated_first_question_title("chat-mismatch", "question", "generated", 1)
     assert frame._current_chat_state["title"] == "新聊天"
-    assert frame._current_chat_state["first_question_auto_title_scheduled"] is False
     assert published == []
 
     monkeypatch.setattr(frame.chat_store, "load_chat", real_load)
+    assert frame.chat_store.load_chat("chat-mismatch")["title"] == "新聊天"
     frame._apply_generated_first_question_title("chat-mismatch", "question", "generated", 1)
     assert frame._current_chat_state["title_revision"] == 2
     assert len(published) == 1

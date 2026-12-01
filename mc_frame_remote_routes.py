@@ -821,7 +821,7 @@ class RemoteRoutesMixin:
         scope = self._remote_attachment_scope(payload, send_id)
         text = str(payload.get("text") or "").strip()
         refs = payload["attachment_file_ids"]
-        if not scope or not text:
+        if not scope:
             return 400, {"accepted": False, "error": "invalid_attachment_submission"}
         if (not isinstance(refs, list) or not refs
                 or any(not isinstance(ref, str) or not ref for ref in refs)
@@ -831,6 +831,8 @@ class RemoteRoutesMixin:
         receipt = store.remote_attachment_send(scope) if store is not None else None
         if receipt is None:
             return 409, {"accepted": False, "error": "attachment_reference_unavailable"}
+        if payload.get("attachment_revision", receipt["revision"]) != receipt["revision"]:
+            return 409, {"accepted": False, "error": "attachment_send_expired"}
         fingerprint = hashlib.sha256(json.dumps(
             [text, refs, payload.get("model"), payload.get("model_change_mode")],
             ensure_ascii=False, separators=(",", ":"),

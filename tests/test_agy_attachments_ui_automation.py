@@ -1,21 +1,25 @@
 import asyncio
 import base64
 import json
+import shutil
 import sqlite3
 import sys
 import time
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.request import Request, urlopen
 
 import pytest
 import wx
 
+import mc_frame_remote_runtime
 from agy_acp import AgyAcpClient
 from chat_store import ChatStore
 from file_transfer import DesktopFileHttpService, DesktopFileLibrary
 from remote_nats import RemoteNatsTransport
 from remote_nats_protocol import rpc_reply_subject
+from test_mobile_desktop_clear_context_e2e import _choose_free_port, _run_with_wx_yield
 
 
 PNG = base64.b64decode(
@@ -64,6 +68,8 @@ for line in sys.stdin:
         assert params["sessionId"] == session
         with open("prompts.jsonl", "a", encoding="utf-8") as log:
             log.write(json.dumps(params["prompt"]) + "\\n")
+        with open("prompt-times.jsonl", "a", encoding="utf-8") as log:
+            log.write(json.dumps(time.monotonic()) + "\\n")
         if params["prompt"][0].get("text") == "execution probe":
             update("agent_thought_chunk", content={"type": "text", "text": "public reasoning fragment"})
             update("plan", entries=[{"content": "继续执行", "status": "in_progress"}])
@@ -367,12 +373,56 @@ def test_agy_desktop_file_picker_preserves_input_on_missing_capability(
 
 
 @pytest.mark.parametrize("queue_after_settings_change", [False, True])
+@pytest.mark.parametrize("instruction", ["Read both attachments", ""])
 def test_agy_rc_attachment_confirmation_and_message_retry_submit_once(
-    frame, tmp_path, wait_for_wx, wait_for_wx_main_loop, agy_attachment_runtime, queue_after_settings_change,
+    frame, tmp_path, wait_for_wx, wait_for_wx_main_loop, agy_attachment_runtime,
+    queue_after_settings_change, instruction, monkeypatch,
 ):
     status, chat = frame._remote_api_new_chat({"model": "agy/main", "agy_workspace": str(tmp_path)})
     assert status == 200, chat
     owner = chat["chat_id"]
+    milestones = {}
+    claim = frame.chat_store.claim_agy_queued_turn
+    commit = frame.chat_store.commit_agy_terminal
+    done = frame._on_done
+    launch = frame._launch_next_agy_tool_turn
+    deliver = frame._deliver_agy_events
+
+    def record_delivery(chat_id, run, batch):
+        started = time.monotonic()
+        deliver(chat_id, run, batch)
+        milestones.setdefault("wx deliveries", []).append((len(batch), started, time.monotonic()))
+
+    def record_done(index, *args, **kwargs):
+        milestones[f"wx {index} started"] = time.monotonic()
+        done(index, *args, **kwargs)
+        milestones[f"wx {index} done"] = time.monotonic()
+
+    def record_launch(chat_id):
+        milestones.setdefault("launch attempts", []).append((
+            time.monotonic(), chat_id in frame._agy_busy, frame._chat_turn_dirty_from.get(chat_id),
+        ))
+        launch(chat_id)
+
+    def record_claim(chat_id, index, *args):
+        milestones["claim started"] = time.monotonic()
+        claimed = claim(chat_id, index, *args)
+        if claimed:
+            milestones["claimed"] = time.monotonic()
+        return claimed
+
+    def record_commit(chat_id, index, *args):
+        milestones[f"commit {index} started"] = time.monotonic()
+        committed = commit(chat_id, index, *args)
+        if committed:
+            milestones[f"committed {index}"] = time.monotonic()
+        return committed
+
+    monkeypatch.setattr(frame.chat_store, "claim_agy_queued_turn", record_claim)
+    monkeypatch.setattr(frame.chat_store, "commit_agy_terminal", record_commit)
+    monkeypatch.setattr(frame, "_on_done", record_done)
+    monkeypatch.setattr(frame, "_launch_next_agy_tool_turn", record_launch)
+    monkeypatch.setattr(frame, "_deliver_agy_events", record_delivery)
     frame.file_library = DesktopFileLibrary(tmp_path / "attachments")
     frame.file_service = http_service = DesktopFileHttpService(frame.file_library)
     transport = RemoteNatsTransport(
@@ -439,7 +489,7 @@ def test_agy_rc_attachment_confirmation_and_message_retry_submit_once(
             assert rpc("file_complete", **complete)[0] == 200
             file_ids.append(upload["file_id"])
 
-        request = {"text": "Read both attachments", "client_send_id": "draft", "attachment_file_ids": file_ids}
+        request = {"text": instruction, "client_send_id": "draft", "attachment_file_ids": file_ids}
         status, reply = rpc("message", **request)
         assert status == 200, reply
         assert rpc("message", **request)[0] == 200
@@ -449,19 +499,49 @@ def test_agy_rc_attachment_confirmation_and_message_retry_submit_once(
             assert frame._remote_api_tool_settings_set_ui({
                 "chat_id": owner, "settings": {"mode": "auto"},
             })[0] == 200
+            queued = frame.chat_store.load_turns(owner)[-1]
+            assert queued["request_status"] == "queued"
+            assert queued["tool_settings"]["mode"] == "plan"
+            assert queued["client_send_id"] == "draft"
+            milestones["predecessor released"] = time.monotonic()
             (tmp_path / "finish-execution").touch()
-        wait_for_wx_main_loop(
-            lambda: frame._chat_target_for_request(owner)[1][-1]["request_status"] == "done",
-            "completed AGY attachment reply",
-        )
-        frame._flush_chat_state_save()
         expected_count = 2 if queue_after_settings_change else 1
+        prompt_times = tmp_path / "prompt-times.jsonl"
+
+        def projected():
+            if "ACP received" not in milestones and prompt_times.is_file():
+                times = prompt_times.read_text(encoding="utf-8").splitlines()
+                if len(times) == expected_count:
+                    milestones["ACP received"] = float(times[-1])
+            if (frame._chat_target_for_request(owner)[1][-1]["request_status"] == "done"
+                    and any(row[:3] == ("answer", expected_count - 1, "Received") for row in frame.answer_meta)):
+                milestones.setdefault("wx projected", time.monotonic())
+                return True
+            return False
+
+        try:
+            wait_for_wx_main_loop(projected, "wx attachment reply projection")
+        except AssertionError as error:
+            raise AssertionError(f"{error}. Milestones: {milestones}") from error
+        assert (milestones["ACP received"] <= milestones[f"committed {expected_count - 1}"]
+                <= milestones["wx projected"])
+        if queue_after_settings_change:
+            assert milestones["committed 0"] <= milestones["claimed"] <= milestones["ACP received"]
+        final_turn = frame.chat_store.load_turns(owner)[-1]
+        assert final_turn["request_status"] == "done" and final_turn["answer_md"] == "Received"
+        assert [Path(item["path"]).read_bytes() for item in final_turn["attachments"]] == [
+            PNG, b"RC_RESOURCE_58E9",
+        ]
+        assert frame._chat_target_for_request(owner)[1][-1]["answer_md"] == "Received"
         assert frame.chat_store.count_turns(owner) == expected_count
         lines = agy_attachment_runtime.read_text(encoding="utf-8").splitlines()
         assert len(lines) == expected_count
         if queue_after_settings_change:
             assert (tmp_path / "last-mode").read_text(encoding="utf-8") == "plan"
-        _, image, resource = json.loads(lines[-1])
+        blocks = json.loads(lines[-1])
+        if instruction:
+            assert blocks.pop(0) == {"type": "text", "text": instruction}
+        image, resource = blocks
         assert image["type"] == "image" and base64.b64decode(image["data"]) == PNG
         assert resource["type"] == "resource" and resource["resource"]["text"] == "RC_RESOURCE_58E9"
     finally:
@@ -565,3 +645,114 @@ def test_agy_native_process_rows_and_paged_literal_answer(
     expected = "  正文𠀋\r\n" + "内容🧪\n" * 2100 + "\r\nT06_END  "
     assert full == expected
     assert reopened.load_chat(owner)["turns"][0]["answer_md"] == expected
+
+
+def test_rc_share_and_library_failures_over_loopback_nats(
+        frame, wx_app, tmp_path, monkeypatch, agy_attachment_runtime):
+    rc = Path(__file__).resolve().parents[2] / "rc"
+    flutter = shutil.which("flutter.bat") or shutil.which("flutter")
+    if not flutter or not (rc / ".dart_tool" / "package_config.json").is_file():
+        pytest.skip("requires the sibling RC worktree and resolved Flutter packages")
+
+    monkeypatch.setattr(frame, "_schedule_first_question_auto_title", lambda *_: None)
+    status, other = frame._remote_api_new_chat({"model": "codex/main", "title": "Other chat"})
+    assert status == 200, other
+    status, target = frame._remote_api_new_chat({
+        "model": "agy/main", "agy_workspace": str(tmp_path), "title": "Attachment target",
+    })
+    assert status == 200, target
+    owner = target["chat_id"]
+    frame.file_library = DesktopFileLibrary(tmp_path / "mc-files")
+    frame.file_service = files = DesktopFileHttpService(frame.file_library)
+    assert files.start()
+    token = "synthetic-attachment-loopback"
+    tcp = _choose_free_port(4693)
+    ws = _choose_free_port(19206)
+    dead_http = _choose_free_port(19305)
+    monkeypatch.setenv("REMOTE_CONTROL_NATS_PORT", str(tcp))
+    monkeypatch.setattr(mc_frame_remote_runtime, "DEFAULT_REMOTE_NATS_WEBSOCKET_PORT", ws)
+    monkeypatch.setattr(frame, "remote_control_pair_id", "default")
+    monkeypatch.setattr(frame, "_ensure_cloudflared_origin_bridge", lambda: None)
+    frame._start_remote_nats_server_if_configured(token=token, host="127.0.0.1")
+    transport = frame._remote_nats_transport
+    server = frame._remote_nats_process
+    try:
+        assert transport is not None and server is not None
+        names = {}
+        evidence = set()
+        library_only = "library-only-long-file-name-for-scaled-keyboard-error-and-retry.txt"
+        original_file = transport.on_file_command
+
+        def file_command(payload):
+            body = frame._file_command_body(payload)
+            send_id = body.get("attachment_send_id")
+            if not send_id:
+                return original_file(payload)
+            command = payload["type"]
+            if command == "file_upload_request":
+                name = body["name"]
+                names[send_id] = name
+                if name == "share-only.txt" and name not in evidence:
+                    evidence.add(name)
+                    return 503, {"accepted": False, "error": "attachment_upload_unavailable"}
+                status, response = original_file(payload)
+                if name == "share-with.txt" and name not in evidence and status == 200:
+                    evidence.add(name)
+                    response["upload_url"] = f"http://127.0.0.1:{dead_http}/failure"
+                return status, response
+            name = names.get(send_id)
+            if command == "file_complete" and name == library_only and name not in evidence:
+                evidence.add(name)
+                return 503, {"accepted": False, "error": "attachment_reference_unavailable"}
+            return original_file(payload)
+
+        original_publish = transport._publish_response
+
+        async def publish(event, subject):
+            body = event.get("body") or {}
+            name = names.get(body.get("client_send_id"))
+            if body.get("accepted") is True and name == "library-with.txt" and name not in evidence:
+                evidence.add(name)
+                return
+            await original_publish(event, subject)
+
+        monkeypatch.setattr(transport, "on_file_command", file_command)
+        monkeypatch.setattr(transport, "_publish_response", publish)
+        completed = _run_with_wx_yield(wx_app, [
+            flutter, "test", "--no-pub", "--reporter=expanded",
+            "test/agy_parity_loopback_test.dart", "--plain-name", "RC system share and library send",
+            f"--dart-define=NATS_E2E_ENDPOINT=ws://127.0.0.1:{server.config.websocket_port}/nats",
+            f"--dart-define=NATS_E2E_TOKEN={token}",
+            f"--dart-define=NATS_E2E_WORKSPACE={tmp_path}",
+            f"--dart-define=NATS_ATTACHMENT_TARGET={owner}",
+        ], rc, timeout=95)
+        assert completed.returncode == 0, completed.stdout
+        expected = {
+            "share-only.txt": "", "share-with.txt": "Share instruction",
+            library_only: "", "library-with.txt": "Library instruction",
+        }
+        assert evidence == expected.keys()
+        assert len(names) == 4
+        turns = frame.chat_store.load_turns(owner)
+        assert len(turns) == 4
+        assert frame.chat_store.count_turns(other["chat_id"]) == 0
+        calls = [json.loads(line) for line in agy_attachment_runtime.read_text(encoding="utf-8").splitlines()]
+        assert len(calls) == 4
+        for (filename, instruction), turn, blocks in zip(expected.items(), turns, calls):
+            assert turn["question"] == instruction
+            attachment, = turn["attachments"]
+            assert Path(attachment["path"]).read_text(encoding="utf-8") == f"TAIL:{filename}"
+            if instruction:
+                assert blocks.pop(0) == {"type": "text", "text": instruction}
+            block, = blocks
+            assert block["type"] == "resource"
+            assert block["resource"]["text"] == f"TAIL:{filename}"
+    finally:
+        files.stop()
+        frame._close_agy_clients()
+        if transport is not None:
+            transport.stop()
+            frame._remote_nats_transport = None
+        if server is not None:
+            server.stop()
+            frame._remote_nats_process = None

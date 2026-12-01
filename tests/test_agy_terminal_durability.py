@@ -369,8 +369,9 @@ def test_confirmed_agy_result_survives_close_without_wx_finish(
 
 
 @pytest.mark.parametrize("source", ["local", "remote"])
+@pytest.mark.parametrize("view", ["other", "preview", "execution"])
 def test_known_agy_result_remains_bound_to_original_chat_after_switch(
-        source, agy_terminal, frame, tmp_path, monkeypatch, wait_for_wx_main_loop):
+        source, view, agy_terminal, frame, tmp_path, monkeypatch, wait_for_wx_main_loop, wx_app):
     gate = tmp_path / "finish"
     monkeypatch.setenv("AGY_TEST_COMPLETION_GATE", str(gate))
     scope = agy_terminal()
@@ -384,6 +385,20 @@ def test_known_agy_result_remains_bound_to_original_chat_after_switch(
     status, current = frame._remote_api_new_chat({"model": "gpt-4o-mini"})
     assert status == 200, current
     assert frame.active_chat_id == current["chat_id"] != owner
+    if view != "other":
+        assert frame._show_history_chat(owner, focus_answer_list=False)
+        if view == "execution":
+            frame._apply_detail_panel_mode("execution")
+    frame.Show()
+    wx_app.ProcessPendingEvents()
+    wx_app.Yield()
+    frame.history_list.SetFocus()
+    wx_app.ProcessPendingEvents()
+    selection = frame._selected_history_chat_id()
+    focus = frame.history_list.FindFocus()
+    if view == "preview":
+        row = next(i for i, item in enumerate(frame.answer_meta) if item[0] == "question")
+        frame.answer_list.SetSelection(row)
     gate.touch()
     wait_for_wx_main_loop(lambda: owner not in frame._agy_busy, "archived owner's published terminal")
     reopened = ChatStore(frame.chat_store.db_path)
@@ -391,6 +406,17 @@ def test_known_agy_result_remains_bound_to_original_chat_after_switch(
     assert persisted["request_status"] == "done"
     assert persisted["answer_md"] == "synthetic verified result"
     assert not reopened.load_turns(current["chat_id"])
+    assert frame._selected_history_chat_id() == selection
+    assert frame.history_list.FindFocus() is focus
+    if view == "other":
+        assert not any("synthetic verified result" in item for item in frame.answer_list.GetStrings())
+    else:
+        if view == "execution":
+            assert frame._detail_panel_mode() == "execution"
+            frame._toggle_detail_panel_mode()
+        else:
+            assert frame.answer_meta[frame.answer_list.GetSelection()][0] == "question"
+        assert any("synthetic verified result" in item for item in frame.answer_list.GetStrings())
 
 
 

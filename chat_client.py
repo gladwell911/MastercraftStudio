@@ -23,7 +23,6 @@ TITLE_SYSTEM_PROMPT = (
     "只输出标题本身，不要引号，不要标点，不要句子。"
     "绝对不要回答问题，不要解释，不要续写，不要输出“X是……”这类回答句。"
 )
-DOUBAO_API_KEY = "b977c688-3f5f-488f-b58f-933c8f042567"
 DOUBAO_MODEL_MAP = {
     "doubao-2.0-pro": "doubao-seed-2-0-pro-260215",
     "doubao-2.0-lite": "doubao-seed-2-0-lite-260215",
@@ -37,6 +36,40 @@ OPENROUTER_TEXT_EXTENSIONS = {".txt", ".text", ".md", ".markdown", ".csv", ".tsv
                              ".log", ".rst", ".json", ".yaml", ".yml", ".xml"}
 AttachmentContent = tuple[str, str, bytes | str]
 MAX_OPENROUTER_ATTACHMENT_BYTES = 32 * 1024 * 1024
+
+
+class DoubaoError(RuntimeError):
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+
+
+def _doubao_headers() -> dict[str, str]:
+    key = os.environ.get("ARK_API_KEY", "").strip()
+    if not key:
+        raise DoubaoError("未配置 ARK_API_KEY")
+    return {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+
+
+def _check_doubao_response(response) -> None:
+    status = response.status_code
+    if status < 400:
+        return
+    code = ""
+    try:
+        body = response.json()
+        error = body.get("error") if isinstance(body, dict) else None
+        if isinstance(error, dict):
+            code = error.get("code")
+    except (ValueError, AttributeError):
+        pass
+    if status == 401:
+        raise DoubaoError("豆包请求失败：401 未授权，ARK_API_KEY 无效或未启用")
+    if status == 403 and code == "AccountOverdueError":
+        raise DoubaoError("豆包请求失败：403 方舟账户欠费（AccountOverdueError）")
+    if status == 403:
+        raise DoubaoError("豆包请求失败：403 方舟服务访问被拒绝")
+    raise DoubaoError(f"豆包请求失败：HTTP {status}", retryable=status in (408, 429) or status >= 500)
 
 
 class AttachmentReadError(ValueError):
@@ -265,8 +298,12 @@ class ChatClient:
         return first if isinstance(first, dict) else {}
 
     @staticmethod
-    def _extract_title_text(data: dict) -> str:
-        text = str(ChatClient._first_choice(data).get("message", {}).get("content", "")).strip()
+    def _extract_title_text(data: object) -> str:
+        message = ChatClient._first_choice(data).get("message") if isinstance(data, dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, str):
+            raise ValueError("Invalid title response")
+        text = content.strip()
         if not text:
             return ""
         return text.splitlines()[0][:40]
@@ -323,18 +360,12 @@ class ChatClient:
             "messages": messages,
             "stream": True,
         }
-        headers = {
-            "Authorization": f"Bearer {DOUBAO_API_KEY}",
-            "Content-Type": "application/json",
-        }
+        headers = _doubao_headers()
 
         parts: list[str] = []
         try:
             with requests.post(url, headers=headers, json=payload, timeout=self.timeout, stream=True) as resp:
-                if resp.status_code == 401:
-                    raise RuntimeError("豆包请求失败：401 未授权。请检查豆包 API Key。")
-                if resp.status_code >= 400:
-                    raise RuntimeError(f"豆包请求失败：HTTP {resp.status_code}。{self._extract_error_detail(resp)}")
+                _check_doubao_response(resp)
 
                 for raw_line in resp.iter_lines(decode_unicode=False):
                     if not raw_line:
@@ -354,10 +385,10 @@ class ChatClient:
                     if delta:
                         parts.append(delta)
                         on_delta(delta)
-        except requests.Timeout as exc:
-            raise RuntimeError("豆包请求超时：60 秒内未完成，请稍后重试。") from exc
-        except requests.RequestException as exc:
-            raise RuntimeError(f"豆包网络请求失败：{exc}") from exc
+        except requests.Timeout:
+            raise DoubaoError("豆包请求超时，请稍后重试", retryable=True) from None
+        except requests.RequestException:
+            raise DoubaoError("豆包网络请求失败，请稍后重试", retryable=True) from None
 
         if not parts:
             raise RuntimeError("豆包未返回任何内容。")
@@ -457,17 +488,18 @@ class ChatClient:
             ],
             "temperature": 0.2,
         }
-        headers = {
-            "Authorization": f"Bearer {DOUBAO_API_KEY}",
-            "Content-Type": "application/json",
-        }
+        headers = _doubao_headers()
         try:
             resp = requests.post(url, headers=headers, json=payload, timeout=self.timeout)
-            if resp.status_code >= 400:
-                return ""
+        except requests.Timeout:
+            raise DoubaoError("豆包请求超时，请稍后重试", retryable=True) from None
+        except requests.RequestException:
+            raise DoubaoError("豆包网络请求失败，请稍后重试", retryable=True) from None
+        _check_doubao_response(resp)
+        try:
             return self._extract_title_text(resp.json())
-        except Exception:
-            return ""
+        except (ValueError, RecursionError):
+            raise DoubaoError("豆包标题响应格式无效，请稍后重试", retryable=True) from None
 
     def rewrite_text(self, text: str, instruction: str, model: str | None = None) -> str:
         url = f"{self.base_url}{CHAT_COMPLETIONS_PATH}"
