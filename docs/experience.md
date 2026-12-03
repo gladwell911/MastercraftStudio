@@ -1,5 +1,11 @@
 # 可复用经验
 
+## ChatGPT 网页两阶段提交与测试隔离
+
+- **经验**：MC 直连本机 CDP 探测默认端口时，wx 主线程永远只读带 TTL 缓存的原子 `(mode, reason)` 快照（由切工具/聚焦/窗口激活触发后台刷新），且 `tests/conftest.py` 必须全局隔离 `MC_CHATGPT_*`、`DEFAULT_CDP_URL` 与探测缓存。
+- **为什么重要**：防止本机端口繁忙时阻塞读屏主线程、防止 `unavailable_reason()` 与 `mode()` 分开调用引发 TOCTOU 穿透到测试夹具，并杜绝自动化测试意外向用户已登录线上浏览器发送测试消息。
+- **下次怎么用**：新增任何受管浏览器直连提交或续聊逻辑时，在 `tests/test_chatgpt_web_live_submit.py` 覆盖无环境变量自动发现、真实 `_on_close` 回收、延迟挂载发送按钮、多聊天并发互斥以及 `admit -> send` 零派发失败恢复草稿。
+
 ## ChatGPT 网页只读读取与 CDP 边界
 
 - **经验**：CDP 只读读取需把“无 `page_url` 多标签页自动发现、混合 Cloudflare/登录门禁、隐藏 Turnstile 放行、第 0 轮已存会话锁定、末次采样收敛与 `deadline` 预算”放进同一套真实 Chrome 回归，并严格区分可见挑战与仅在 `messageNodes.length === 0` 生效的被动特征。
