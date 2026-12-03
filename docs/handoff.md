@@ -2,25 +2,38 @@
 
 更新日期 2026-12-03。源码工作树为 `D:/code/sj/mc`，`main` 跟踪 `origin/main`。日常 MC 运行自 `D:/code/cx/mc/mc.exe`。
 
-## 桌面网页版工具与本机验证
+## 桌面网页版工具与网页回填
 
-MC 源码提供“ChatGPT 网页版”工具。默认选择该工具后会显示服务未就绪，保留问题草稿。真实 chatgpt.com 自动问答、该站点的模型和推理强度、RC 手机端完整问答、附件及冻结包均待实现或验证。日常安装包未更新。
+2026-12-03，MC 源码提供“ChatGPT 网页版”工具以及经本机受管 Chrome CDP 只读读取 `chatgpt.com` 回答并回填原提问轮次的能力。默认普通发送仍显示服务未就绪并保留草稿；真实 `chatgpt.com` 自动发问、站点模型/推理强度、RC 手机端完整问答、附件与冻结包均未完成，日常安装包未更新。
 
-开发者可在 Windows 安装 Chrome 后，在项目根的新 PowerShell 中设置 $env:MC_LOCAL_WEB_CHAT_TEST = "1"，再运行 .venv/Scripts/python.exe main.py。在工具组合框选择“ChatGPT 网页版”，选择“本机测试”模型和强度，新建聊天并提交文字。每轮在独立的临时 Chrome Profile 加载仓库内的测试页，页面回显文字、实际选择项及本地传入的上轮问题。回答进入 MC 原列表和详情，切换聊天可从历史查看。此模式仅供源码验证。
+### 已完成内容（2026-12-03）
 
-当前回归命令如下。在 MC 根目录串行运行 wx 用例。主仓独立验证耗时 51.82 秒，四个文件加远程目录用例最终 109 项通过，2 项因缺少独立 Codex 运行环境跳过。扩大测试中曾有 22 项失败，22 个节点均在修复前基线复现，远程目录断言随后修正并通过。其余 21 项仍待独立处理。
+- **ChatGPT 网页只读读取与原轮次回填**：
+  - `chatgpt_web_reader.py` 与 `worker_launcher.py --read-chatgpt-web`、`web_chat_worker.py::DesktopWebReadWorker`（Windows Job Object 管理）实现独立后台只读读取。仅允许连接本机 loopback CDP（`127.0.0.1`/`localhost`，拒绝端口 0 及非法端口，不关闭既有标签页或共享浏览器），支持环境变量 `MC_CHATGPT_CDP_URL`（默认 `http://127.0.0.1:9222`）。
+  - 自动核对 `chatgpt.com` 页面域名、会话 ID（`/c/<id>`）与有序对话轮次中的目标问题；存在同问题歧义或会话不匹配时拒绝回填并保留 `unknown` 待核对状态。
+  - 检测到 Cloudflare 挑战或未登录页时立即返回 `needs_manual_action`（严禁绕过或自动点击验证）；通过元素可见性与消息节点校验避免隐藏 Turnstile 误拦已登录对话页。
+  - 检测到停止按钮、流式状态或正文仍在变化时有界等待并经连续稳定采样收敛，超时保留 `unknown`。纯只读 DOM→Markdown 提取完整保留段落、标题、嵌套列表（含 `<div><ul>` 包装）、链接（相对路径解析与括号转义）、行内代码、带语言围栏代码块（无 `<code>` 的 `<pre>` 亦过滤按钮装饰、保留列表内代码块空行）、引用与表格，不依赖系统剪贴板。
+  - `chat_store.py::load_desktop_web_receipt` 与 `reconcile_desktop_web_answer` 在受保护事务中单次写入 `answer_md`、`request_status="done"`、`web_session`、`answer_at` 与未披露设置标记；重复读取核对原记录（一致返回 `already_saved` 不新增重复回答，不一致返回 `conflict` 不覆盖），清空后代次递增拒绝迟到回调。
+  - `mc_frame_requests.py::_read_chatgpt_web_answer_for_turn` 与 `mc_frame_answers.py::_show_answer_menu`（「从 ChatGPT 网页读取回答」）复用 `_show_admitted_web_turn` 更新原轮次与详情。主线程使用 `busy_timeout(0)` 并设关闭/清空门禁；切聊期间回填归属原轮次并保留当前草稿与焦点；第 0 轮重复读取回退使用已存 `web_session.id` 锁定会话；旧代次迟到提示不污染当前状态栏。
+- **独立审查与修复**：经 `bmad-code-review` 核实 11 项问题（High 2 / Medium 8 / Low 1），已通过 `bmad-build-auto` 全部修复并补齐自动化回归。详见[读取回填计划与审查清单](../_bmad-output/plan-chatgpt-web-answer-readback.md)和[11 项审查修复记录](../_bmad-output/plan-chatgpt-web-readback-review-fixes.md)。
+- **本机 Chrome 受控测试模式（保留兼容）**：设置 `$env:MC_LOCAL_WEB_CHAT_TEST = "1"` 后运行 `.venv/Scripts/python.exe main.py`，可在“ChatGPT 网页版”下用独立临时 Chrome Profile 加载本地测试页验证列表、详情与历史。前期记录见[桌面计划与十项修复清单](../_bmad-output/plan-web-desktop-vertical.md)、[修复验证](../_bmad-output/plan-web-desktop-review-remediation.md)和[延期记录](../_bmad-output/deferred-work.md)。
+
+### 已验证内容与当前阻塞
+
+- 2026-12-03 串行运行以下回归命令（包含新增 8 项真实 Chrome/CDP/wx 测试与既有 5 组网页/工具设置回归）：
+  - 新增 `tests/test_chatgpt_web_answer_readback.py` **8/8 全部通过**（覆盖无 `page_url` 自动发现、多标签页混合拦截与歧义、隐藏 Turnstile、流式等待与末次采样收敛、复杂 DOM→Markdown 含表格、切聊保草稿与焦点、内存归档直切与重开历史详情、重复读取幂等与冲突、清空隔离、写锁重试、Worker 回收、菜单绑定不泄漏与非法/0 端口校验）。
+  - 完整串行结果：**115 通过，2 跳过，2 失败**（57.70 秒）。2 跳过为独立 Codex 运行时用例；2 失败为既有 `tests/test_local_web_chat_ui_automation.py` 两条 `press_alt_a` 用例在当前无交互前台桌面会话返回 `GetForegroundWindow() == None`（前置逻辑全通，待已解锁交互桌面复跑）。
+- **真实 `chatgpt.com` 阻塞点**：2026-12-03 对本机运行中的无头 `ChromeAutomationProfile`（`127.0.0.1:9222`）只读探测 `https://chatgpt.com/` 返回 Cloudflare `"请稍候…"` 拦截页，`read_chatgpt_web_answer` 立即返回 `needs_manual_action (cloudflare_challenge)`。禁止在无头模式尝试自动绕过或点击验证。
 
 ```powershell
-.venv/Scripts/python.exe -m pytest -q -rs -p no:faulthandler tests/test_local_web_chat_ui_automation.py tests/test_chatgpt_web_admission.py tests/test_worker_launcher.py tests/test_chat_tool_settings_ui_automation.py tests/test_main_remote_routes.py::test_remote_model_list_returns_visible_combo_order
+.venv/Scripts/python.exe -m pytest -q -rs -p no:faulthandler tests/test_chatgpt_web_answer_readback.py tests/test_local_web_chat_ui_automation.py tests/test_chatgpt_web_admission.py tests/test_worker_launcher.py tests/test_chat_tool_settings_ui_automation.py tests/test_main_remote_routes.py::test_remote_model_list_returns_visible_combo_order
 ```
 
-原远程受理路径仍提供持久回执，桌面夹具保持独立归属。源代码和审查依据见[桌面计划与十项修复清单](../_bmad-output/plan-web-desktop-vertical.md)、[修复验证](../_bmad-output/plan-web-desktop-review-remediation.md)和[延期记录](../_bmad-output/deferred-work.md)。
+### 下一步：真实 `chatgpt.com` 实机验收与续进
 
-### 下一步：从 ChatGPT 网页读取回答并回填 MC
-
-1. **读取指定回答。** 先在隔离的 MC 实例中读取 `chatgpt.com` 上已经生成的一条回答。确认网页会话和问题与目标轮次对应，读出完整正文，保留段落、列表、链接和代码块。网页仍在生成时继续等待，无法确认正文完整时保留待核对状态。
-2. **回填原提问轮次。** 复用 MC 的回答保存、列表和详情入口，将完整正文写入原轮次一次。读取期间切到其他聊天，回填仍归原轮次，并保留当前聊天的草稿和键盘焦点。重复读取时核对原记录，避免新增重复回答。
-3. **用真实网页验收。** 关闭本机测试模式，用带唯一标记的问题生成一条含多段正文和指定尾标的回答。逐段比对网页正文和 MC 详情，确认列表指向同一轮次、历史重开后全文仍可读，并核对数据库只保存了一份回答。
+1. **在可见专用 Chrome 完成验证并实机验收单条回填**：在可见的 `%LOCALAPPDATA%/ChromeAutomationProfile`（`127.0.0.1:9222`）中人工通过 Cloudflare 验证并登录 `chatgpt.com`，用带唯一标记的问题生成一条含多段正文、列表、链接、代码块和指定尾标的回答；关闭 `MC_LOCAL_WEB_CHAT_TEST`，在隔离 MC 实例触发「从 ChatGPT 网页读取回答」，逐段比对网页正文与 MC 回答列表/详情、验证历史重开可读、确认数据库仅保存一份且重复读取提示一致。
+2. **在已解锁交互式桌面复跑两条 `press_alt_a` 既有回归**：运行 `tests/test_local_web_chat_ui_automation.py -k alt_a` 确认前台快捷键路径保持通过。
+3. **后续扩展**：完成上述真实网页单条回填验收后，再按实际授权与站点能力评估真实发问、模型/推理强度同步、RC 手机端联调及冻结包。
 
 ## 2026-12-01 AGY 首发、终答、方舟标题与跨端附件
 

@@ -1,6 +1,6 @@
 # 文档索引
 
-2026-12-03 的 MC 源码新增网页版工具。真实服务当前未就绪，开发者可用本机 Chrome 测试页验证问答、模型选择和历史详情。见[桌面网页版工具与本机验证](handoff.md#桌面网页版工具与本机验证)。
+2026-12-03 的 MC 源码新增网页版工具、本机 Chrome 测试页验证，以及经本机受管 Chrome CDP 只读读取 `chatgpt.com` 回答并回填原轮次的能力；默认自动发送仍显示未就绪，真实 `chatgpt.com` 实机回填待在可见专用 Chrome 完成 Cloudflare 验证与登录后验收。见[桌面网页版工具与网页回填](handoff.md#桌面网页版工具与网页回填)。
 
 2026-12-01 配套源码完成 AGY 首发与终答恢复、方舟首问标题及跨端纯附件。最新验证见 [当前交接](handoff.md#2026-12-01-agy-首发终答方舟标题与跨端附件)。
 
@@ -50,6 +50,7 @@
 | Windows Codex stdio 进程树与历史刷新 | `codex_windows_process.py`、`codex_client.py`、`codex_history.py` | `tests/test_codex_app_server_process_windows.py`、`tests/test_codex_native_history.py` |
 | 独立笔记编辑窗口 | `notes_edit_window.py`（由 `mc_frame_notes.py` 打开） | `tests/test_notes_edit_window_unit.py` |
 | Kimi 客户端、事件、队列、V2 与 WebSocket | `kimi_server_api.py`、`kimi_server_client.py`、`kimi_server_events.py`、`kimi_server_queue.py`、`kimi_server_v2.py`、`kimi_server_websocket.py` | `tests/test_kimi_server_client_unit.py`、`tests/test_kimi_integration_*.py` |
+| ChatGPT 网页版受管 Worker 与只读回填 | `chatgpt_web_reader.py`、`web_chat_worker.py`、`worker_launcher.py`、`mc_frame_requests.py`、`mc_frame_answers.py`、`chat_store.py` | `tests/test_chatgpt_web_answer_readback.py`、`tests/test_local_web_chat_ui_automation.py`、`tests/test_chatgpt_web_admission.py` |
 
 历史记录中的 `tests/test_main_unit.py` 和 `tests/test_kimi_integration.py` 对应拆分前的版本。迁移与验证记录见 [职责拆分计划](../_bmad-output/implementation-artifacts/plan-mc-code-split.md)。
 

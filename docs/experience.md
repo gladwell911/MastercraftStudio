@@ -1,5 +1,15 @@
 # 可复用经验
 
+## ChatGPT 网页只读读取与 CDP 边界
+
+- **经验**：CDP 只读读取需把“无 `page_url` 多标签页自动发现、混合 Cloudflare/登录门禁、隐藏 Turnstile 放行、第 0 轮已存会话锁定、末次采样收敛与 `deadline` 预算”放进同一套真实 Chrome 回归，并严格区分可见挑战与仅在 `messageNodes.length === 0` 生效的被动特征。
+- **为什么重要**：真实多标签页和已登录页面常同时存在旧会话、隐藏 Turnstile 字段或挂起标签页；只传显式 `page_url` 的测试无法暴露自动发现、门禁优先级和预算超支缺陷。
+- **下次怎么用**：修改 `chatgpt_web_reader.py` 或 DOM→Markdown 转换（无 `<code>` 的 `<pre>`、包装嵌套列表 `<div><ul>`、列表内嵌代码块空行、含括号/相对链接、表格）时，直接扩展并串行运行 `tests/test_chatgpt_web_answer_readback.py`。
+
+- **经验**：wx 主线程读取 SQLite 回执统一使用 `with store.busy_timeout(0):` 并在入口拦截 `_closing` 与 `_clear_pending_for(owner)`；后台回调写状态栏前核对当前可见聊天的 `revision` 和目标轮次的 `client_send_id`；临时右键菜单用 `menu.Bind(...)` + `try/finally: menu.Destroy()`。
+- **为什么重要**：避免后台写锁卡住读屏焦点 5 秒、关闭竞态遗留孤儿 Worker、清空后旧代次状态栏污染以及 `ChatFrame` 动态事件表泄漏。
+- **下次怎么用**：新增任何桌面后台读取/回填动作或列表右键菜单项时，先在测试中注入 SQLite 独占写锁、关闭/清空中拦截、切聊保焦点和反复弹窗销毁断言。
+
 ## 核实桌面提交和回填
 
 将 SQLite 终答、原生回答列表的刷新和详情显示设为三个独立断言。发问后既要留在原聊天等待当前列表自动更新，也要试一次切走后返回。本轮在保持原聊天可见时，测试发现正文已经落盘而 wx 回调却因未初始化的关闭标记中断。
