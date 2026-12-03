@@ -369,11 +369,13 @@ class ChatHistoryMixin:
                         start = 0
                     if start is not None:
                         start = min(start, len(turns))
-                        store.replace_turns_from(owner, turns[start:], start_index=start)
+                        saved = store.replace_turns_from(owner, turns[start:], start_index=start)
                         if publish and publication_pair:
-                            for index in range(start, len(turns)):
+                            for index, saved_turn in enumerate(saved, start):
+                                if not isinstance(saved_turn, dict):
+                                    continue
                                 ChatHistoryMixin._persist_close_turn_facts(
-                                    store, publication_pair, owner, titles[owner], index, turns[index])
+                                    store, publication_pair, owner, titles[owner], index, saved_turn)
                                 projected.add((owner, index))
                 steps = chat.get("execution_steps")
                 if steps and not store.load_recent_execution_steps(owner, limit=1)[0]:
@@ -456,10 +458,13 @@ class ChatHistoryMixin:
                 self._flush_pending_answer_reads(normalized)
             return
         start_index = max(0, min(int(dirty_from), len(turns or [])))
+        saved_turns = list(turns or [])[start_index:]
         replace_from = getattr(store, "replace_turns_from", None)
         if callable(replace_from):
             options = {"attachment_scope": attachment_scope} if attachment_scope else {}
-            replace_from(normalized, list(turns or [])[start_index:], start_index=start_index, **options)
+            persisted = replace_from(normalized, saved_turns, start_index=start_index, **options)
+            if persisted is not None:
+                saved_turns = persisted
         else:
             store.replace_turns(normalized, turns or [])
         if getattr(self, "_pending_answer_reads", None):
@@ -475,8 +480,9 @@ class ChatHistoryMixin:
                 else self._chat_summary_by_id(normalized)
             )
             chat_title = str((chat_summary or {}).get("title") or "").strip()
-            for index in range(start_index, len(turns or [])):
-                turn = turns[index] if isinstance(turns[index], dict) else {}
+            for index, turn in enumerate(saved_turns, start_index):
+                if not isinstance(turn, dict):
+                    continue
                 if str(turn.get("request_status") or "") == "failed":
                     self._push_remote_attention(normalized, "failed",
                         str(turn.get("client_send_id") or f"turn-{index}"),

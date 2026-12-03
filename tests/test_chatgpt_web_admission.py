@@ -117,3 +117,49 @@ def test_additive_schema_tolerates_duplicate_legacy_ids(store):
     assert message(store)[1]["turn_index"] == 2
     with sqlite3.connect(store.db_path) as db:
         assert db.execute("SELECT payload_json FROM turns WHERE turn_index<2 ORDER BY turn_index").fetchall() == original
+
+
+@pytest.mark.parametrize("suffix", [False, True])
+def test_old_snapshot_keeps_receipts_and_allows_same_turn_update(store, suffix):
+    write = store.replace_turns_from if suffix else store.replace_turns
+    first = message(store)
+    second = message(store, client_send_id="two", text="second")
+    rows = store.load_turns("web")
+    write("web", [])
+    write("web", [dict(rows[1], question="wrong slot")])
+    assert store.load_turns("web") == rows
+    done = dict(rows[0], answer_md="answer", request_status="done")
+    write("web", [done])
+    write("web", rows)
+    assert store.load_turns("web")[0]["request_status"] == "done"
+    reopened = ChatStore(store.db_path)
+    assert message(reopened) == first
+    assert message(reopened, client_send_id="two", text="second") == second
+    assert reopened.canonical_turn_id("web", legacy_turn_index=1) == second[1]["turn_id"]
+    store.begin_clear_operation("web", idempotency_key="clear")
+    write("web", rows)
+    assert store.count_turns("web") == 0
+    store.delete_chat("web")
+    write("web", rows)
+    assert store.count_turns("web") == 0
+
+
+def test_dangling_receipt_is_not_acknowledged(store):
+    message(store)
+    with sqlite3.connect(store.db_path) as db:
+        db.execute("DELETE FROM turns WHERE chat_id='web'")
+    assert message(store)[0] == 409
+
+
+def test_mixed_legacy_snapshot_preserves_canonical_identity_and_new_final_metadata(store):
+    store.replace_turns("web", [{"question": "legacy"}])
+    with sqlite3.connect(store.db_path) as db:
+        db.execute("UPDATE turns SET payload_json=json_set(payload_json,'$.model',?)", (CHATGPT_WEB_MODEL_ID,))
+    receipt = message(store)
+    legacy, accepted = store.load_turns("web")
+    done = dict(accepted, request_status="done", answer_md="answer")
+    store.replace_turns("web", [legacy, done])
+    store.replace_turns_from("web", [dict(done, provider_message_id="original")], start_index=1)
+    store.replace_turns_from("web", [dict(done, provider_message_id="conflicting")], start_index=1)
+    assert store.load_turns("web")[1]["provider_message_id"] == "original"
+    assert message(store) == receipt

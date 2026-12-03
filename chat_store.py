@@ -1433,6 +1433,15 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
                 if row["fingerprint"] != fingerprint:
                     raise WebRequestConflict("发送 ID 已用于不同的正文、模型或推理档位。")
                 index, turn_id = row["turn_index"], row["turn_id"]
+                target = conn.execute(
+                    "SELECT t.payload_json FROM canonical_turns c JOIN turns t ON "
+                    "t.chat_id=c.chat_id AND t.turn_index=c.legacy_turn_index "
+                    "WHERE c.chat_id=? AND c.legacy_turn_index=? AND c.turn_id=?",
+                    (chat_id, index, turn_id)).fetchone()
+                current = self._json_dict(target[0]) if target else {}
+                if (current.get("revision"), current.get("device_id"), current.get("client_send_id"),
+                    current.get("model")) != (revision, device_id, client_send_id, CHATGPT_WEB_MODEL_ID):
+                    raise WebRequestConflict("网页回执对应的原始轮次不可用。")
             else:
                 index = conn.execute(
                     "SELECT COALESCE(MAX(turn_index),-1)+1 FROM turns WHERE chat_id=?", (chat_id,),
@@ -1589,10 +1598,41 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
             conn.execute("BEGIN IMMEDIATE")
             self._replace_turns_conn(conn, normalized, turns)
 
+    def _merge_web_snapshot(self, conn, owner, start, incoming, existing):
+        """Keep current accepted turns at their canonical slots when an older snapshot arrives."""
+        claims = {row["turn_index"] for row in conn.execute(
+            "SELECT turn_index FROM chatgpt_web_requests WHERE chat_id=? AND turn_index>=?",
+            (owner, start))}
+        for offset, turn in enumerate(incoming):
+            index = start + offset
+            old = existing.get(index)
+            if index not in claims:
+                if (isinstance(turn, dict) and turn.get("model") == CHATGPT_WEB_MODEL_ID
+                        and not (old and old.get("model") == CHATGPT_WEB_MODEL_ID
+                                 and self._same_canonical_turn(old, turn))):
+                    return False  # cleared or deleted web generation
+                continue
+            if old is None:
+                return False
+            same = isinstance(turn, dict) and all(
+                turn.get(k) == old.get(k) for k in
+                ("model", "revision", "device_id", "client_send_id", "question", "tool_settings"))
+            if (not same or not self._same_canonical_turn(old, turn)
+                    or (old.get("request_status") != "queued" and turn.get("request_status") == "queued")
+                    or (old.get("request_status") in {"done", "failed", "cancelled"}
+                        and (old.get("request_status"), old.get("answer_md"), old.get("request_error"))
+                        != (turn.get("request_status"), turn.get("answer_md"), turn.get("request_error")))):
+                incoming[offset] = old
+        if claims:
+            incoming.extend(existing.get(i) for i in range(start + len(incoming), max(claims) + 1))
+        return True
+
     def _replace_turns_conn(self, conn, normalized, turns):
         incoming = [turn for turn in (turns or []) if isinstance(turn, dict)]
         existing = {int(row["turn_index"]): self._json_dict(row["payload_json"])
                     for row in conn.execute("SELECT turn_index,payload_json FROM turns WHERE chat_id=?", (normalized,))}
+        if not self._merge_web_snapshot(conn, normalized, 0, incoming, existing):
+            return
         for index, turn in enumerate(incoming):
             old = existing.get(index)
             if old is not None and self._keep_settled_turn(old, turn):
@@ -1607,16 +1647,16 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
             "INSERT INTO turns(chat_id, turn_index, payload_json) VALUES (?, ?, ?)",
             [
                 (normalized, idx, json.dumps(turn, ensure_ascii=False))
-                for idx, turn in enumerate(incoming)
+                for idx, turn in enumerate(incoming) if isinstance(turn, dict)
             ],
         )
         self._backfill_canonical_turns_conn(conn, normalized, incoming, 0)
 
     def replace_turns_from(self, chat_id: str, turns: list[dict[str, Any]], *,
-                           start_index: int = 0, attachment_scope: tuple = ()) -> None:
+                           start_index: int = 0, attachment_scope: tuple = ()) -> list:
         normalized = str(chat_id or "").strip()
         if not normalized:
-            return
+            return []
         start = max(0, self._int_or(start_index, 0))
         suffix = list(turns or [])
         with self._connect() as conn:
@@ -1633,6 +1673,8 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
                     raise ValueError("attachment_send_expired")
             existing = {int(row["turn_index"]): self._json_dict(row["payload_json"])
                         for row in conn.execute("SELECT turn_index,payload_json FROM turns WHERE chat_id=? AND turn_index>=?", (normalized,start))}
+            if not self._merge_web_snapshot(conn, normalized, start, suffix, existing):
+                return []
             for offset, turn in enumerate(suffix):
                 index = start + offset
                 old = existing.get(index)
@@ -1654,6 +1696,7 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
                 ],
             )
             self._backfill_canonical_turns_conn(conn, normalized, suffix, start)
+            return suffix
 
     @staticmethod
     def _same_canonical_turn(old: dict[str, Any], new: dict[str, Any]) -> bool:
