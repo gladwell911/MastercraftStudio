@@ -6,6 +6,7 @@ import hashlib
 import json
 import sqlite3
 import uuid
+from dataclasses import dataclass
 from chat_store_execution import _DISCLOSABLE_EXECUTION_FACT
 from native_history import allows_final_notification
 from chat_store_schema import MAX_INT64
@@ -16,6 +17,31 @@ from remote_nats_protocol import NOTIFY_KINDS, compact_notification
 USER_VISIBLE_NOTIFICATION_KINDS = frozenset({"assistant_final", "user_message", "action_required", "failed"})
 
 
+@dataclass(frozen=True)
+class SavedHistoryTurn:
+    """Canonical identities read inside the transaction that saved the snapshot."""
+    chat_id: str
+    revision: int
+    index: int
+    turn_id: str
+    user_id: str | None
+    assistant_id: str | None
+
+    def check(self, conn, owner, message_id=None):
+        if owner != self.chat_id or (message_id and message_id not in (self.user_id, self.assistant_id)):
+            raise ValueError("STALE_HISTORY_PUBLICATION")
+        row = conn.execute(
+            "SELECT 1 FROM canonical_turns c JOIN turns t ON t.chat_id=c.chat_id "
+            "AND t.turn_index=c.legacy_turn_index LEFT JOIN v2_chat_state s ON s.chat_id=c.chat_id "
+            "WHERE c.chat_id=? AND c.turn_id=? AND c.legacy_turn_index=? AND COALESCE(s.revision,1)=? "
+            "AND (? IS NULL OR EXISTS (SELECT 1 FROM canonical_messages m WHERE m.message_id=? "
+            "AND m.turn_id=c.turn_id AND m.legacy_turn_index=c.legacy_turn_index))",
+            (owner, self.turn_id, self.index, self.revision, message_id, message_id),
+        ).fetchone()
+        if row is None:
+            raise ValueError("STALE_HISTORY_PUBLICATION")
+
+
 class ChatStoreNotificationsMixin:
     def _is_terminal_history_chat_conn(self, conn: sqlite3.Connection, chat_id: str) -> bool:
         return conn.execute(
@@ -24,7 +50,8 @@ class ChatStoreNotificationsMixin:
         ).fetchone() is not None
 
     def commit_durable_fact(self, *, pair_id: str, domain: str, envelope: dict[str, Any],
-                            execution: bool = False, publication_deadline: float | None = None) -> dict[str, Any]:
+                            execution: bool = False, publication_deadline: float | None = None,
+                            saved_turn: SavedHistoryTurn | None = None) -> dict[str, Any]:
         """Atomically store an immutable fact and its byte-stable publication row."""
         if not self.v2_writes_enabled:
             raise RuntimeError("V2_READ_ONLY_RECOVERY")
@@ -55,6 +82,8 @@ class ChatStoreNotificationsMixin:
             raise ValueError("INVALID_CANONICAL_VALUE") from exc
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if saved_turn is not None:
+                saved_turn.check(conn, owner, envelope["body"].get("message_id") or saved_turn.user_id)
             def check_publication_deadline():
                 if publication_deadline is not None and self._clock.monotonic() >= publication_deadline:
                     conn.rollback()
@@ -120,7 +149,7 @@ class ChatStoreNotificationsMixin:
             return normalized
 
     def commit_attention_notification(self, *, pair_id: str, chat_id: str, kind: str,
-                                      operation_id: str, text: str) -> dict[str, Any]:
+                                      operation_id: str, text: str, saved_turn: SavedHistoryTurn | None = None) -> dict[str, Any]:
         """An actionable fact has event identity, never an answer read sequence."""
         if kind not in {"action_required", "failed"} or not str(operation_id).strip():
             raise ValueError("INVALID_ATTENTION_NOTIFICATION")
@@ -142,7 +171,7 @@ class ChatStoreNotificationsMixin:
             existing = conn.execute("SELECT envelope_json FROM durable_facts WHERE event_id=?", (event_id,)).fetchone()
         if existing:
             return json.loads(existing[0])
-        return self.commit_durable_fact(pair_id=pair_id, domain="events", envelope={
+        return self.commit_durable_fact(pair_id=pair_id, domain="events", saved_turn=saved_turn, envelope={
             "event_id": event_id, "kind": kind, "chat_id": owner, "origin_client": "mc",
             "body": {"generation": state["generation"], "chat_title": str(row[0] or "Chat"),
                      "text": str(text).strip(), "operation_id": str(operation_id)}})
@@ -177,10 +206,13 @@ class ChatStoreNotificationsMixin:
         text: str,
         chat_title: str,
         origin_client: str = "mc",
+        saved_turn: SavedHistoryTurn | None = None,
     ) -> dict[str, Any]:
         """Commit one pair-scoped notification fact backed by a canonical message."""
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if saved_turn is not None:
+                saved_turn.check(conn, chat_id, message_id)
             return self._commit_message_notification_fact_conn(conn, pair_id=pair_id, domain=domain, chat_id=chat_id, message_id=message_id, notification_kind=notification_kind, text=text, chat_title=chat_title, origin_client=origin_client)
 
     def _commit_message_notification_fact_conn(

@@ -13,7 +13,7 @@ import wx
 from contextlib import nullcontext
 from agy_acp import AGY_CHAT_FIELDS, AGY_MODEL_ID
 from chat_client import DoubaoError
-from chat_store import is_mc_owned_chat
+from chat_store import CHATGPT_WEB_MODEL_ID, StaleWebSnapshot, is_mc_owned_chat
 from native_history import AGY_CLEAR_BINDING_FIELDS, CODEX_STORAGE_FIELDS, NATIVE_CHAT_FIELDS, allows_final_notification
 from codex_client import (
     DEFAULT_CODEX_APPROVAL_MODE,
@@ -47,6 +47,21 @@ _LOG = logging.getLogger(__name__)
 
 def _unfinished_agy_answer(turn: dict) -> bool:
     return turn.get("model") == AGY_MODEL_ID and turn.get("request_status") in ("pending", "unknown")
+
+
+def _failed_turn_operation_id(turn, index):
+    send_id = turn.get("client_send_id")
+    if turn.get("model") == CHATGPT_WEB_MODEL_ID and send_id and turn.get("device_id") and turn.get("revision"):
+        return "web:" + json.dumps([turn["revision"], turn["device_id"], send_id], separators=(",", ":"))
+    return str(send_id or f"turn-{index}")
+
+
+def _web_snapshot_options(chat):
+    if chat.get("model") == CHATGPT_WEB_MODEL_ID or any(
+            isinstance(turn, dict) and turn.get("model") == CHATGPT_WEB_MODEL_ID
+            for turn in chat.get("turns") or ()):
+        return {"snapshot_revision": int(chat.get("revision") or 1)}
+    return {}
 
 
 class ChatHistoryMixin:
@@ -111,9 +126,13 @@ class ChatHistoryMixin:
             chat_id = str(chat.get("id") or "").strip()
             if not chat_id:
                 continue
-            store.upsert_chat(chat)
-            if isinstance(chat.get("turns"), list):
-                store.replace_turns(chat_id, chat.get("turns") or [])
+            options = _web_snapshot_options(chat)
+            try:
+                store.upsert_chat(chat, **options)
+                if isinstance(chat.get("turns"), list):
+                    store.replace_turns(chat_id, chat.get("turns") or [], **options)
+            except StaleWebSnapshot:
+                continue
             if isinstance(chat.get("execution_steps"), list):
                 store.replace_execution_steps(chat_id, chat.get("execution_steps") or [])
 
@@ -257,18 +276,27 @@ class ChatHistoryMixin:
                 state = self._current_chat_state if isinstance(getattr(self, "_current_chat_state", None), dict) else {}
                 active_steps = state.get("execution_steps") if isinstance(state.get("execution_steps"), list) else []
                 active["execution_steps"] = active_steps
-                store.upsert_chat(active)
-                self._persist_dirty_chat_turns(store, active_id, active["turns"])
-                self._persist_initial_execution_steps_if_needed(store, active_id, active_steps)
-                self._chat_metadata_dirty_ids.discard(active_id)
+                options = _web_snapshot_options(active)
+                try:
+                    store.upsert_chat(active, **options)
+                except StaleWebSnapshot:
+                    pass
+                else:
+                    self._persist_dirty_chat_turns(store, active_id, active["turns"], **options)
+                    self._persist_initial_execution_steps_if_needed(store, active_id, active_steps)
+                    self._chat_metadata_dirty_ids.discard(active_id)
                 archived = [chat for chat in archived if chat["id"] != active_id]
         for chat in archived:
             chat_id = chat["id"]
             if chat_id in pending_clear or self._agy_terminal_write_rejected(chat_id):
                 continue
-            store.upsert_chat(chat)
+            options = _web_snapshot_options(chat)
+            try:
+                store.upsert_chat(chat, **options)
+            except StaleWebSnapshot:
+                continue
             if isinstance(chat.get("turns"), list):
-                self._persist_dirty_chat_turns(store, chat_id, chat.get("turns") or [])
+                self._persist_dirty_chat_turns(store, chat_id, chat.get("turns") or [], **options)
             steps = chat.get("execution_steps") if isinstance(chat.get("execution_steps"), list) else []
             self._persist_initial_execution_steps_if_needed(store, chat_id, steps)
             self._chat_metadata_dirty_ids.discard(chat_id)
@@ -303,23 +331,27 @@ class ChatHistoryMixin:
                 archived = [chat for chat in archived if chat["id"] != active_id]
         rows = [chat for chat in ([active] if active else []) + archived
                 if isinstance(chat, dict) and chat.get("id") and not self._agy_terminal_write_rejected(chat["id"])]
+        web_keys = getattr(self, "_pending_web_final_keys", {})
+        pending_finals = tuple((owner, index, web_keys.get((owner, index)))
+                               for owner, index in sorted(getattr(self, "_pending_remote_finals", ())))
         return (
             self.chat_store if self._chat_store_enabled else None,
             self.state_path, data, copy.deepcopy(tuple(rows)), dict(self._chat_turn_dirty_from),
             self._close_publication_pair, self._close_pair_id,
-            tuple(sorted(getattr(self, "_pending_remote_finals", ()))),
+            pending_finals,
             tuple(copy.deepcopy(list(self._failed_answer_read_writes.items()))) + tuple(
                 (uuid.uuid4().hex, copy.deepcopy(read)) for read in getattr(self, "_pending_answer_reads", {}).values()),
             tuple(getattr(self, "_close_unattempted_resends", ())),
         )
 
     @staticmethod
-    def _persist_close_turn_facts(store, pair, owner, title, index, turn):
+    def _persist_close_turn_facts(store, pair, owner, title, index, turn, saved_turn=None):
+        guard = {"saved_turn": saved_turn} if saved_turn is not None else {}
         if turn.get("request_status") == "failed":
             try:
                 store.commit_attention_notification(pair_id=pair, chat_id=owner, kind="failed",
-                    operation_id=str(turn.get("client_send_id") or f"turn-{index}"),
-                    text=str(turn.get("request_error") or "请求失败"))
+                    operation_id=_failed_turn_operation_id(turn, index),
+                    **guard, text=str(turn.get("request_error") or "请求失败"))
             except (ValueError, RuntimeError):
                 pass
         for role, kind, field in (("user", "question", "question"), ("assistant", "final", "answer_md")):
@@ -327,15 +359,24 @@ class ChatHistoryMixin:
             if not text or (role == "assistant" and (text == REQUESTING_TEXT or _unfinished_agy_answer(turn))):
                 continue
             try:
-                message_id = store.resolve_canonical_message_by_turn(owner, role=role, turn_index=index)
+                if saved_turn is not None:
+                    message_id = saved_turn.user_id if role == "user" else saved_turn.assistant_id
+                    if not message_id:
+                        continue
+                else:
+                    message_id = store.resolve_canonical_message_by_turn(owner, role=role, turn_index=index)
             except ValueError as exc:
+                if str(exc) == "STALE_HISTORY_PUBLICATION":
+                    return
                 if str(exc) != "EVENT_ID_CONFLICT":
                     store.quarantine(str(exc), {"chat_id": owner, "turn_index": index, "role": role})
                 continue
             try:
                 store.commit_message_execution_projection(pair_id=pair, domain="events", chat_id=owner,
-                                                           message_id=message_id, projection_kind=kind)
+                                                           message_id=message_id, projection_kind=kind, **guard)
             except ValueError as exc:
+                if str(exc) == "STALE_HISTORY_PUBLICATION":
+                    return
                 if str(exc) != "EVENT_ID_CONFLICT":
                     store.quarantine(str(exc), {"chat_id": owner, "turn_index": index, "role": role})
                     continue
@@ -345,9 +386,9 @@ class ChatHistoryMixin:
                 try:
                     store.commit_message_notification_fact(pair_id=pair, domain="events", chat_id=owner,
                         message_id=message_id, notification_kind=notification, text=text, chat_title=title,
-                        origin_client="mc")
+                        origin_client="mc", **guard)
                 except ValueError as exc:
-                    if str(exc) not in {"EVENT_ID_CONFLICT", "TERMINAL_HISTORY_NOTIFICATION"}:
+                    if str(exc) not in {"EVENT_ID_CONFLICT", "TERMINAL_HISTORY_NOTIFICATION", "STALE_HISTORY_PUBLICATION"}:
                         store.quarantine(str(exc), {"chat_id": owner, "turn_index": index, "role": role})
 
     @staticmethod
@@ -359,9 +400,15 @@ class ChatHistoryMixin:
             titles = {chat["id"]: str(chat.get("title") or "").strip() for chat in rows}
             publish = store.v2_writes_enabled
             projected = set()
+            stale_owners = set()
             for chat in rows:
                 owner = chat["id"]
-                store.upsert_chat(chat)
+                options = _web_snapshot_options(chat)
+                try:
+                    store.upsert_chat(chat, **options)
+                except StaleWebSnapshot:
+                    stale_owners.add(owner)
+                    continue
                 turns = chat.get("turns")
                 if isinstance(turns, list):
                     start = dirty.get(owner)
@@ -369,13 +416,21 @@ class ChatHistoryMixin:
                         start = 0
                     if start is not None:
                         start = min(start, len(turns))
-                        saved = store.replace_turns_from(owner, turns[start:], start_index=start)
+                        targets = {}
+                        if options and publish and publication_pair:
+                            options["publication_targets"] = targets
+                        try:
+                            saved = store.replace_turns_from(owner, turns[start:], start_index=start,
+                                                             **options)
+                        except StaleWebSnapshot:
+                            stale_owners.add(owner)
+                            continue
                         if publish and publication_pair:
                             for index, saved_turn in enumerate(saved, start):
-                                if not isinstance(saved_turn, dict):
+                                if not isinstance(saved_turn, dict) or (options and index not in targets):
                                     continue
                                 ChatHistoryMixin._persist_close_turn_facts(
-                                    store, publication_pair, owner, titles[owner], index, saved_turn)
+                                    store, publication_pair, owner, titles[owner], index, saved_turn, targets.get(index))
                                 projected.add((owner, index))
                 steps = chat.get("execution_steps")
                 if steps and not store.load_recent_execution_steps(owner, limit=1)[0]:
@@ -387,15 +442,20 @@ class ChatHistoryMixin:
                     if str(exc) not in {"STALE_READ_GENERATION", "INVALID_READ_TARGET", "CHAT_NOT_FOUND"}:
                         raise
             if publish:
-                for owner, index in pending_finals:
-                    if (owner, index) in projected:
+                for owner, index, *binding in pending_finals:
+                    web_key = binding[0] if binding else None
+                    if owner in stale_owners or (owner, index) in projected:
                         continue
-                    turns = store.load_turns(owner)
-                    if 0 <= index < len(turns) and turns[index].get("request_status") == "done":
-                        summary = store.load_chat_summary(owner) if owner not in titles else None
-                        ChatHistoryMixin._persist_close_turn_facts(
-                            store, publication_pair or pair, owner,
-                            titles.get(owner) or str((summary or {}).get("title") or "").strip(), index, turns[index])
+                    pending = store.load_pending_history_final(owner, index)
+                    if pending is None:
+                        continue
+                    turn, title, target = pending
+                    if web_key is not None or turn.get("model") == CHATGPT_WEB_MODEL_ID:
+                        if not web_key or not all(web_key) or web_key != tuple(
+                                turn.get(key) for key in ("revision", "device_id", "client_send_id")):
+                            continue
+                    ChatHistoryMixin._persist_close_turn_facts(
+                        store, publication_pair or pair, owner, title, index, turn, target)
         temporary = path.with_suffix(path.suffix + ".closing")
         temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         temporary.replace(path)
@@ -440,7 +500,7 @@ class ChatHistoryMixin:
         self._chat_turn_dirty_from[normalized] = index if previous is None else min(previous, index)
 
     def _persist_dirty_chat_turns(self, store, chat_id: str, turns: list[dict], *,
-                                  attachment_scope: tuple = ()) -> None:
+                                  attachment_scope: tuple = (), snapshot_revision=None) -> None:
         normalized = str(chat_id or "").strip()
         if not normalized or normalized in getattr(self, "_shortcut_clear_pending", {}):
             return
@@ -460,10 +520,23 @@ class ChatHistoryMixin:
         start_index = max(0, min(int(dirty_from), len(turns or [])))
         saved_turns = list(turns or [])[start_index:]
         replace_from = getattr(store, "replace_turns_from", None)
+        targets = {}
         if callable(replace_from):
             options = {"attachment_scope": attachment_scope} if attachment_scope else {}
-            persisted = replace_from(normalized, saved_turns, start_index=start_index, **options)
+            if snapshot_revision is not None:
+                options["snapshot_revision"] = snapshot_revision
+                if getattr(self, "_remote_nats_transport", None) is not None:
+                    options["publication_targets"] = targets
+            try:
+                persisted = replace_from(normalized, saved_turns, start_index=start_index, **options)
+            except StaleWebSnapshot:
+                if attachment_scope:
+                    raise
+                return
             if persisted is not None:
+                if snapshot_revision is not None and saved_turns != persisted:
+                    turns[start_index:] = persisted
+                    self._invalidate_remote_state_cache()
                 saved_turns = persisted
         else:
             store.replace_turns(normalized, turns or [])
@@ -483,9 +556,14 @@ class ChatHistoryMixin:
             for index, turn in enumerate(saved_turns, start_index):
                 if not isinstance(turn, dict):
                     continue
+                if snapshot_revision is not None:
+                    if index in targets:
+                        ChatHistoryMixin._persist_close_turn_facts(
+                            store, transport.subjects.pair_id, normalized, chat_title, index, turn, targets[index])
+                    continue
                 if str(turn.get("request_status") or "") == "failed":
                     self._push_remote_attention(normalized, "failed",
-                        str(turn.get("client_send_id") or f"turn-{index}"),
+                        _failed_turn_operation_id(turn, index),
                         str(turn.get("request_error") or "\u8bf7\u6c42\u5931\u8d25"))
                 for role, kind, content_key in (("user", "question", "question"),
                                                 ("assistant", "final", "answer_md")):
@@ -2003,6 +2081,8 @@ class ChatHistoryMixin:
             self._show_history_menu(chat_id)
 
     def _model_for_chat_selection(self, chat: dict | None) -> str:
+        if (chat or {}).get("model") == CHATGPT_WEB_MODEL_ID:
+            return CHATGPT_WEB_MODEL_ID
         model = bindings.app.normalize_model_id(str((chat or {}).get("model") or "").strip(), default="")
         if model:
             return model

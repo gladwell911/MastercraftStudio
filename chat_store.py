@@ -14,7 +14,7 @@ from typing import Any, Iterator
 
 from agy_acp import AGY_MODEL_ID
 from chat_store_execution import ChatStoreExecutionMixin
-from chat_store_notifications import ChatStoreNotificationsMixin
+from chat_store_notifications import ChatStoreNotificationsMixin, SavedHistoryTurn
 from chat_store_schema import ChatStoreSchemaMixin, MAX_INT64, V2_MIGRATION_KEY
 from context_usage import NATIVE_USAGE_FIELDS
 from execution_projection import canonical_answer_timestamp, should_show_execution_step
@@ -25,12 +25,18 @@ from native_history import (
 
 
 CHAT_PAYLOAD_FIELDS = {"turns", "execution_steps"}
+CANONICAL_IDENTITY_FIELDS = ("model", "provider", "provider_kind", "provider_user_message_id",
+                             "session_id", "thread_id", "turn_id", "provider_message_id")
 CHATGPT_WEB_MODEL_ID = "chatgpt_web/main"
 MC_OWNED_HISTORY = "COALESCE(json_extract(c.metadata_json,'$.native_identity'),'') <> c.id"
 
 
 def is_mc_owned_chat(chat_id: str, chat: dict) -> bool:
     return bool(chat_id) and chat.get("native_identity") != chat_id
+
+
+class StaleWebSnapshot(ValueError):
+    """The captured web chat generation no longer owns this history."""
 
 
 class WebRequestConflict(ValueError):
@@ -647,9 +653,14 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
         finally:
             conn.close()
 
-    def upsert_chat(self, chat: dict[str, Any]) -> None:
+    def upsert_chat(self, chat: dict[str, Any], *, snapshot_revision=None) -> None:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if snapshot_revision is not None:
+                current = conn.execute("SELECT revision FROM v2_chat_state WHERE chat_id=?",
+                                       (chat["id"],)).fetchone()
+                if snapshot_revision != (current[0] if current else 1):
+                    raise StaleWebSnapshot("stale_web_snapshot")
             self._upsert_chat_conn(conn, chat)
 
     def stage_agy_handoff(self, chat, turn):
@@ -1440,7 +1451,9 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
                     (chat_id, index, turn_id)).fetchone()
                 current = self._json_dict(target[0]) if target else {}
                 if (current.get("revision"), current.get("device_id"), current.get("client_send_id"),
-                    current.get("model")) != (revision, device_id, client_send_id, CHATGPT_WEB_MODEL_ID):
+                    current.get("model"), current.get("question"), current.get("tool_settings")) != (
+                        revision, device_id, client_send_id, CHATGPT_WEB_MODEL_ID, text,
+                        dict(settings, tool="chatgpt_web")):
                     raise WebRequestConflict("网页回执对应的原始轮次不可用。")
             else:
                 index = conn.execute(
@@ -1590,19 +1603,33 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
         return (old.get("agy_native_terminal_reason") in ("end_turn", "cancelled")
                 and new.get("request_status") == "pending")
 
-    def replace_turns(self, chat_id: str, turns: list[dict[str, Any]]) -> None:
+    def replace_turns(self, chat_id: str, turns: list[dict[str, Any]], *, snapshot_revision=None) -> None:
         normalized = str(chat_id or "").strip()
         if not normalized:
             return
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            self._replace_turns_conn(conn, normalized, turns)
+            self._replace_turns_conn(conn, normalized, turns, snapshot_revision)
 
-    def _merge_web_snapshot(self, conn, owner, start, incoming, existing):
+    def _merge_web_snapshot(self, conn, owner, start, incoming, existing, snapshot_revision):
         """Keep current accepted turns at their canonical slots when an older snapshot arrives."""
+        if snapshot_revision is not None:
+            if self._turn_owner_conn(conn, owner, {}, snapshot_revision) is None:
+                raise StaleWebSnapshot("stale_web_snapshot")
+        else:
+            # Older callers can only vouch for the generation carried by an admitted turn.
+            revisions = {turn["revision"] for turn in incoming if isinstance(turn, dict)
+                         and turn.get("model") == CHATGPT_WEB_MODEL_ID and type(turn.get("revision")) is int}
+            if any(self._turn_owner_conn(conn, owner, {}, revision) is None for revision in revisions):
+                return False
         claims = {row["turn_index"] for row in conn.execute(
             "SELECT turn_index FROM chatgpt_web_requests WHERE chat_id=? AND turn_index>=?",
             (owner, start))}
+        if not claims.issubset(existing):
+            if snapshot_revision is not None:
+                raise StaleWebSnapshot("missing_web_turn")
+            return False
+        dropped = object()
         for offset, turn in enumerate(incoming):
             index = start + offset
             old = existing.get(index)
@@ -1610,10 +1637,10 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
                 if (isinstance(turn, dict) and turn.get("model") == CHATGPT_WEB_MODEL_ID
                         and not (old and old.get("model") == CHATGPT_WEB_MODEL_ID
                                  and self._same_canonical_turn(old, turn))):
-                    return False  # cleared or deleted web generation
+                    if snapshot_revision is None and not turn.get("revision"):
+                        return False
+                    incoming[offset] = old if old is not None else dropped
                 continue
-            if old is None:
-                return False
             same = isinstance(turn, dict) and all(
                 turn.get(k) == old.get(k) for k in
                 ("model", "revision", "device_id", "client_send_id", "question", "tool_settings"))
@@ -1623,15 +1650,24 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
                         and (old.get("request_status"), old.get("answer_md"), old.get("request_error"))
                         != (turn.get("request_status"), turn.get("answer_md"), turn.get("request_error")))):
                 incoming[offset] = old
+            else:
+                retained = {key: old[key] for key in CANONICAL_IDENTITY_FIELDS
+                            if old.get(key) and not turn.get(key)}
+                if retained:
+                    incoming[offset] = {**turn, **retained}
         if claims:
             incoming.extend(existing.get(i) for i in range(start + len(incoming), max(claims) + 1))
+        # An absent slot before a durable claim is a hole. Keep its index reserved.
+        last_claim = max(claims, default=-1)
+        incoming[:] = [None if turn is dropped else turn for offset, turn in enumerate(incoming)
+                       if turn is not dropped or start + offset < last_claim]
         return True
 
-    def _replace_turns_conn(self, conn, normalized, turns):
+    def _replace_turns_conn(self, conn, normalized, turns, snapshot_revision=None):
         incoming = [turn for turn in (turns or []) if isinstance(turn, dict)]
         existing = {int(row["turn_index"]): self._json_dict(row["payload_json"])
                     for row in conn.execute("SELECT turn_index,payload_json FROM turns WHERE chat_id=?", (normalized,))}
-        if not self._merge_web_snapshot(conn, normalized, 0, incoming, existing):
+        if not self._merge_web_snapshot(conn, normalized, 0, incoming, existing, snapshot_revision):
             return
         for index, turn in enumerate(incoming):
             old = existing.get(index)
@@ -1652,8 +1688,26 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
         )
         self._backfill_canonical_turns_conn(conn, normalized, incoming, 0)
 
+    def load_pending_history_final(self, owner, index):
+        """Read a final and its exact publication target in one SQLite snapshot."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT t.payload_json,h.title,COALESCE(s.revision,1),c.turn_id,u.message_id,a.message_id "
+                "FROM turns t JOIN chats h ON h.id=t.chat_id JOIN canonical_turns c "
+                "ON c.chat_id=t.chat_id AND c.legacy_turn_index=t.turn_index "
+                "LEFT JOIN v2_chat_state s ON s.chat_id=t.chat_id "
+                "LEFT JOIN canonical_messages u ON u.turn_id=c.turn_id AND u.role='user' "
+                "JOIN canonical_messages a ON a.turn_id=c.turn_id AND a.role='assistant' "
+                "WHERE t.chat_id=? AND t.turn_index=? AND json_extract(t.payload_json,'$.request_status')='done'",
+                (owner, index)).fetchone()
+        if row is None:
+            return None
+        payload, title, revision, turn_id, user_id, assistant_id = row
+        return self._json_dict(payload), title, SavedHistoryTurn(owner, revision, index, turn_id, user_id, assistant_id)
+
     def replace_turns_from(self, chat_id: str, turns: list[dict[str, Any]], *,
-                           start_index: int = 0, attachment_scope: tuple = ()) -> list:
+                           start_index: int = 0, attachment_scope: tuple = (), snapshot_revision=None,
+                           publication_targets: dict | None = None) -> list:
         normalized = str(chat_id or "").strip()
         if not normalized:
             return []
@@ -1661,19 +1715,11 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
         suffix = list(turns or [])
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            if attachment_scope:
-                updated = conn.execute(
-                    "UPDATE remote_attachment_sends SET state='accepted' "
-                    "WHERE pair_id=? AND device_id=? AND chat_id=? AND send_id=? AND revision=? "
-                    "AND state='starting' AND revision=MAX(1,COALESCE("
-                    "(SELECT revision FROM v2_chat_state WHERE chat_id=?),1))",
-                    (*attachment_scope, normalized),
-                )
-                if updated.rowcount != 1:
-                    raise ValueError("attachment_send_expired")
             existing = {int(row["turn_index"]): self._json_dict(row["payload_json"])
                         for row in conn.execute("SELECT turn_index,payload_json FROM turns WHERE chat_id=? AND turn_index>=?", (normalized,start))}
-            if not self._merge_web_snapshot(conn, normalized, start, suffix, existing):
+            if not self._merge_web_snapshot(conn, normalized, start, suffix, existing, snapshot_revision):
+                if attachment_scope:
+                    raise ValueError("attachment_send_expired")
                 return []
             for offset, turn in enumerate(suffix):
                 index = start + offset
@@ -1683,6 +1729,21 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
                 elif isinstance(turn, dict) and old is not None and not self._same_canonical_turn(old, turn):
                     conn.execute("DELETE FROM canonical_messages WHERE chat_id=? AND legacy_turn_index=?", (normalized,index))
                     conn.execute("DELETE FROM canonical_turns WHERE chat_id=? AND legacy_turn_index=?", (normalized,index))
+            if attachment_scope:
+                pair, device, chat, send_id, _revision = attachment_scope
+                if chat != normalized or not any(
+                        isinstance(turn, dict) and turn.get("client_send_id") == send_id
+                        and turn.get("remote_attachment_source") == [pair, device] for turn in suffix):
+                    raise ValueError("attachment_send_expired")
+                updated = conn.execute(
+                    "UPDATE remote_attachment_sends SET state='accepted' "
+                    "WHERE pair_id=? AND device_id=? AND chat_id=? AND send_id=? AND revision=? "
+                    "AND state='starting' AND revision=MAX(1,COALESCE("
+                    "(SELECT revision FROM v2_chat_state WHERE chat_id=?),1))",
+                    (*attachment_scope, normalized),
+                )
+                if updated.rowcount != 1:
+                    raise ValueError("attachment_send_expired")
             end = start + len(suffix)
             conn.execute("DELETE FROM canonical_messages WHERE chat_id=? AND legacy_turn_index>=?", (normalized,end))
             conn.execute("DELETE FROM canonical_turns WHERE chat_id=? AND legacy_turn_index>=?", (normalized,end))
@@ -1696,6 +1757,15 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
                 ],
             )
             self._backfill_canonical_turns_conn(conn, normalized, suffix, start)
+            if publication_targets is not None:
+                for row in conn.execute(
+                        "SELECT c.legacy_turn_index,c.turn_id,u.message_id,a.message_id FROM canonical_turns c "
+                        "LEFT JOIN canonical_messages u ON u.turn_id=c.turn_id AND u.role='user' "
+                        "LEFT JOIN canonical_messages a ON a.turn_id=c.turn_id AND a.role='assistant' "
+                        "WHERE c.chat_id=? AND c.legacy_turn_index>=?", (normalized, start)):
+                    index, turn_id, user_id, assistant_id = row
+                    publication_targets[index] = SavedHistoryTurn(normalized, snapshot_revision, index,
+                                                                  turn_id, user_id, assistant_id)
             return suffix
 
     @staticmethod
@@ -1708,8 +1778,7 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
         # Missing provider identity is commonly filled after the first save.
         # Only conflicting established identities denote a different turn.
         return all(not old.get(key) or not new.get(key) or str(old[key]) == str(new[key])
-                   for key in ("model", "provider", "provider_kind", "provider_user_message_id",
-                               "session_id", "thread_id", "turn_id", "provider_message_id"))
+                   for key in CANONICAL_IDENTITY_FIELDS)
 
     def _backfill_canonical_turns_conn(self, conn: sqlite3.Connection, chat_id: str,
                                        turns: list[dict[str, Any]], start: int) -> None:

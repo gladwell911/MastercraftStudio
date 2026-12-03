@@ -469,7 +469,7 @@ class RemoteRoutesMixin:
             turn.get("answer_identity"), turn.get("answer_alias_of"),
             str(turn.get("request_status") or ""),
             str(turn.get("request_error") or ""),
-            str(turn.get("client_send_id") or ""),
+            str(turn.get("client_send_id") or ""), turn.get("device_id"), turn.get("revision"),
         )
         cache = getattr(self, "_remote_turn_payload_cache", None)
         if not isinstance(cache, dict):
@@ -493,6 +493,8 @@ class RemoteRoutesMixin:
             "request_status": str(turn.get("request_status") or ""),
             "request_error": str(turn.get("request_error") or ""),
         }
+        if model == CHATGPT_WEB_MODEL_ID:
+            payload.update(device_id=turn.get("device_id"), revision=turn.get("revision"))
         created_at = _finite_timestamp(turn.get("created_at"))
         if created_at is not None:
             payload["created_at"] = created_at
@@ -907,10 +909,15 @@ class RemoteRoutesMixin:
             return 400, {"accepted": False, "error": "attachment_model_unsupported"}
         if not store.claim_remote_attachment_send(scope, fingerprint):
             return 409, {"accepted": False, "error": "attachment_send_unconfirmed"}
-        accepted, message = self._submit_archived_remote_question(
-            target, text, model, client_send_id=send_id, attachments=attachments,
-            attachment_scope=scope, active=active, prepared_attachments=prepared_attachments,
-        )
+        try:
+            accepted, message = self._submit_archived_remote_question(
+                target, text, model, client_send_id=send_id, attachments=attachments,
+                attachment_scope=scope, active=active, prepared_attachments=prepared_attachments,
+            )
+        except ValueError as exc:
+            if str(exc) != "attachment_send_expired":
+                raise
+            return 409, {"accepted": False, "error": "attachment_send_expired"}
         if not accepted:
             store.release_remote_attachment_send(scope)
             if isinstance(message, ToolSettingsUnavailable):
@@ -919,6 +926,52 @@ class RemoteRoutesMixin:
         self._push_remote_state(chat_id)
         self._push_remote_history_changed(chat_id)
         return 200, confirmation
+
+    def _show_admitted_web_turn(self, receipt):
+        owner = receipt["chat_id"]
+        index = receipt["turn_index"]
+        active = owner in {self.active_chat_id, self.current_chat_id}
+        chat = self._current_chat_state if active else self._find_archived_chat(owner)
+        summary = self.chat_store.load_chat_summary(owner)
+        if summary is None or summary["revision"] != receipt["revision"]:
+            return
+        new_summary = chat is None
+        if new_summary:
+            chat = dict(summary)
+            self.archived_chats.append(chat)
+        generation_changed = int(chat.get("revision") or 1) != summary["revision"]
+        summary_changed = any(chat.get(key) != summary[key] for key in ("turn_count", "updated_at", "revision"))
+        turns = self.active_session_turns if active else chat.get("turns")
+        rows_changed = False
+        if isinstance(turns, list):
+            start = 0 if generation_changed else min(len(turns), index)
+            end = summary["turn_count"] if generation_changed or index >= len(turns) else index + 1
+            committed = []
+            for offset in range(start, end, 64):
+                stop = min(offset + 64, end)
+                total, page = self.chat_store.load_turns_page(owner, before_turn_index=stop, limit=stop - offset)
+                if total != summary["turn_count"] or len(page) != stop - offset:
+                    return
+                committed.extend(page)
+            if index - start >= len(committed) or any(committed[index - start].get(key) != receipt[key]
+                                                      for key in ("revision", "device_id", "client_send_id")):
+                return
+            target = slice(start, None if generation_changed else end)
+            rows_changed = turns[target] != committed
+            if rows_changed:
+                turns[target] = committed
+                chat["turns"] = turns
+        chat.update({key: summary[key] for key in ("revision", "updated_at", "turn_count")})
+        visible = active if self.view_mode == "active" else self.view_history_id == owner
+        if rows_changed and visible:
+            self._refresh_answer_list_preserving_selection(refresh_execution=False, preserve_panel=True)
+        if not (new_summary or summary_changed or rows_changed):
+            # Unhydrated archives can acquire a final without changing count or activity time.
+            self._invalidate_remote_state_cache()
+            self._invalidate_remote_history_list_cache()
+            return
+        self._upsert_history_row(owner, allow_reorder=False)
+        self._push_remote_history_changed(owner)
 
     def _remote_api_message_ui(self, payload: dict) -> tuple[int, dict]:
         if "attachment_file_ids" in payload:
@@ -931,11 +984,14 @@ class RemoteRoutesMixin:
             if isinstance(owner, str) and self._clear_pending_for(owner):
                 return 409, {"accepted": False, "error": "clear_context_pending"}
             try:
-                receipt = store.admit_chatgpt_web_request(
-                    chat_id=owner, revision=payload.get("revision"), device_id=payload.get("device_id"),
-                    client_send_id=payload.get("client_send_id"), text=payload.get("text"),
-                    settings=payload.get("tool_settings"),
-                )
+                # Serialize with the wx pending-clear guard, but never wait for a writer on wx.
+                with store.busy_timeout(0 if wx.IsMainThread() else 5):
+                    receipt = store.admit_chatgpt_web_request(
+                        chat_id=owner, revision=payload.get("revision"), device_id=payload.get("device_id"),
+                        client_send_id=payload.get("client_send_id"), text=payload.get("text"),
+                        settings=payload.get("tool_settings"),
+                    )
+                    self._show_admitted_web_turn(receipt)
             except WebRequestConflict as exc:
                 return 409, {"accepted": False, "error": str(exc)}
             except ValueError as exc:
@@ -2077,7 +2133,18 @@ class RemoteRoutesMixin:
         pending = getattr(self, "_pending_remote_finals", None)
         if pending is None:
             pending = self._pending_remote_finals = set()
-        pending.add((str(chat_id), int(turn_index)))
+        item = (str(chat_id), int(turn_index))
+        pending.add(item)
+        active = chat_id in {self.active_chat_id, self.current_chat_id}
+        chat = self._current_chat_state if active else self._find_archived_chat(chat_id)
+        turns = self.active_session_turns if active else (chat or {}).get("turns") or []
+        turn = turns[turn_index] if turn_index < len(turns) else {}
+        if turn.get("model") == CHATGPT_WEB_MODEL_ID or (chat or {}).get("model") == CHATGPT_WEB_MODEL_ID:
+            keys = getattr(self, "_pending_web_final_keys", None)
+            if keys is None:
+                keys = self._pending_web_final_keys = {}
+            keys[item] = tuple(turn.get(key) for key in ("revision", "device_id", "client_send_id"))
+
 
     def _flush_pending_remote_finals(self) -> None:
         if getattr(self, "_close_started", False):
@@ -2111,6 +2178,9 @@ class RemoteRoutesMixin:
                 retry_needed = True
                 continue
             pending.discard((chat_id, turn_index))
+        web_keys = getattr(self, "_pending_web_final_keys", {})
+        for item in web_keys.keys() - pending:
+            del web_keys[item]
         if retry_needed and not getattr(self, "_pending_remote_final_retry_scheduled", False):
             schedule = getattr(self, "_call_later_if_alive", None)
             if callable(schedule):

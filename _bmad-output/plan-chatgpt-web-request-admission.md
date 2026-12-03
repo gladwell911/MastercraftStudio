@@ -66,3 +66,25 @@ Status: blocked
 Blocking condition: implementation verification failed
 
 新增 18 个入口与存储用例通过，独立运行确认；相邻三套合计 145 通过、5 个基线可复现失败。清空前后的 canonical ID 复用已修正。额外的历史一致性验收在真实临时库中失败：接受请求后执行 replace_turns_from(chat_id, [], start_index=0)，重放返回同一回执但持久回合数为 0。保留源码和测试供用户指定的独立审查以及之后的修复轮使用。本轮未执行内置快速审查或提交。
+## Code Review
+
+### 2026-12-03
+
+正式 thorough，基线 db868f6 至 a4e9b84；4 个镜头完成。0 decision-needed，9 patch，3 defer，2 rejected。受理为按钮/Worker 尚未上线的基础能力，本轮不以远端推理结果作为验收。
+
+- [x] [Review][Patch] 高：跨代快照通过当前槽位后，清空前的普通尾轮复活；同代批次中的失效槽位会吞掉有效终答。SQLite 复现先清空再受理 new，旧快照恢复为 new、old legacy；有效终答加 stale 槽位保存返回 [] 后仍 queued。明确来源代次、区分过期和部分有效写入，日常入口不能把未保存数据清除脏标志。 [chat_store.py:1609]
+- [x] [Review][Patch] 高：终答身份被缺字段旧快照擦去，后续可接受冲突供应商消息 ID。SQLite 三次写入 A、缺失、B，历史记录 B，canonical 保留 A。 [chat_store.py:1619]
+- [x] [Review][Patch] 中：拒绝写入后缀时，同事务较早进行的附件 starting→accepted 不能单独提交；覆盖混合快照拒绝路径。 [chat_store.py:1665]
+- [x] [Review][Patch] 中：受理当前已打开聊天后，history/read 等前台读取可从旧内存漏读新轮。保证已提交记录在正规读取入口可见。 [mc_frame_remote_routes.py:1637]
+- [x] [Review][Patch] 高：新受理事务使用 wx 主线程及默认 5 秒写锁等待；在受锁期间键盘和读屏阻塞。明确目标的网页写入应在前台线程外执行并保持 clear 守卫正确。 [mc_frame_remote_routes.py:788]
+- [x] [Review][Patch] 中：校验同 ID 重放的持久正文与工具设置，避免有槽位和身份但正文被其他写路径改动时仍确认成功；单独验证同键异载荷与坏槽位。 [chat_store.py:1441]
+- [x] [Review][Patch] 中：增加日常保存、关闭批次两个实际发布入口的回归，确认被拒快照的 failed 不进入真正 outbox，含非零 start_index 的截断与错位保护。 [mc_frame_history.py:374]
+- [x] [Review][Patch] 中：增加网页模型在清空已待处理、revision 尚未变化窗口内拒绝测试。 [mc_frame_remote_routes.py:931]
+- [x] [Review][Patch] 低：首发、重放及不同设备应按原始请求逐项断言 accepted、chat_id、revision、device_id、client_send_id，不能只以多个响应彼此相等判断。 [tests/test_chatgpt_web_admission.py:42]
+- [x] [Review][Defer] 网页 Worker 运行中状态与部分回复的跨版本合并：此次没有生成 Worker 或可产生 running 状态的网页执行入口，应在其引入时验证单调状态与正文更新。 [chat_store.py:1619]
+- [x] [Review][Defer] 正式网页客户端端到端、重启及从队列实际执行：此票仅为现有 MC 持久聊天受理，客户端和 Worker 留后续联调。 [tests/test_chatgpt_web_admission.py:22]
+- [x] [Review][Defer] 清空与发布之间 race 的消息身份绑定：索引定位早已存在，持久化和独立发布并非此次新增；需并发 clear 与发布实测以定影响。 [mc_frame_history.py:483]
+
+Rejected
+- 直接恢复无任何来源的“旧网页专属模型”没有历史运行版兼容前提；允许无代次导入反而重开已清空数据路径。普通历史保存仍保留。
+- 产品必须立即提供 RC 客户端/网页执行不属当前受理票，也没有宣称已完成。端到端验证记录在 defer 中。

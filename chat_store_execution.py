@@ -250,7 +250,7 @@ class ChatStoreExecutionMixin:
 
     def commit_message_execution_projection(self, *, pair_id: str, domain: str,
                                             chat_id: str, message_id: str,
-                                            projection_kind: str) -> dict[str, Any]:
+                                            projection_kind: str, saved_turn=None) -> dict[str, Any]:
         """Commit a content-free deterministic question/final timeline projection."""
         owner = self.normalize_chat_id(chat_id)
         canonical_message = str(message_id or "").strip()
@@ -258,27 +258,31 @@ class ChatStoreExecutionMixin:
         expected_role = {"question": "user", "final": "assistant"}.get(kind)
         if not canonical_message or expected_role is None:
             raise ValueError("INVALID_MESSAGE_PROJECTION")
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT cm.chat_id,cm.role,cm.turn_id,cm.legacy_turn_index FROM canonical_messages cm WHERE cm.message_id=?",
-                (canonical_message,),
-            ).fetchone()
-        if row is None or str(row["chat_id"]) != owner or str(row["role"]).lower() != expected_role:
-            raise ValueError("AMBIGUOUS_CANONICAL_MESSAGE")
+        if saved_turn is not None:
+            turn_id, turn_index = saved_turn.turn_id, saved_turn.index
+        else:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT cm.chat_id,cm.role,cm.turn_id,cm.legacy_turn_index FROM canonical_messages cm WHERE cm.message_id=?",
+                    (canonical_message,),
+                ).fetchone()
+            if row is None or str(row["chat_id"]) != owner or str(row["role"]).lower() != expected_role:
+                raise ValueError("AMBIGUOUS_CANONICAL_MESSAGE")
+            turn_id, turn_index = str(row["turn_id"]), int(row["legacy_turn_index"])
         projection_name = "user-question" if kind == "question" else "assistant-final"
         return self.commit_durable_fact(
             pair_id=pair_id,
             domain=domain,
-            execution=True,
+            execution=True, saved_turn=saved_turn,
             envelope={
                 "event_id": f"projection:{canonical_message}:{projection_name}",
                 "kind": "execution_entry",
                 "chat_id": owner,
-                "turn_id": str(row["turn_id"]),
+                "turn_id": turn_id,
                 "body": {
                     "kind": kind,
                     "message_id": canonical_message,
-                    "turn_index": int(row["legacy_turn_index"]),
+                    "turn_index": turn_index,
                     "title": "我：" if kind == "question" else "小助理：",
                     "detail": "",
                 },
