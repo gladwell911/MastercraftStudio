@@ -1671,10 +1671,8 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
                 prior = self._desktop_web_previous_session(conn, owner, revision, index)
             except WebRequestConflict:
                 return {"outcome": "rejected", "reason": "prior_session_unconfirmed"}
-            if receipt.get("session") is not None and receipt.get("session") != prior:
+            if receipt.get("session") != prior:
                 return {"outcome": "rejected", "reason": "prior_session_mismatch"}
-            if prior and session_id != str(prior.get("id") or "").strip():
-                return {"outcome": "rejected", "reason": "session_mismatch"}
 
             status = str(turn.get("request_status") or "")
             if status == "done":
@@ -1698,6 +1696,8 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
                 }
             if status != "unknown":
                 return {"outcome": "rejected", "reason": f"invalid_status:{status}"}
+            if prior and session_id != str(prior.get("id") or "").strip():
+                return {"outcome": "rejected", "reason": "session_mismatch"}
 
             normalized_session = dict(session)
             normalized_session["id"] = session_id

@@ -14,6 +14,7 @@ import pytest
 import wx
 
 import chatgpt_web_reader
+import web_chat_worker
 from browser_open import find_chrome, is_administrator
 from chat_store import CHATGPT_WEB_MODEL_ID, ChatStore, V2_MIGRATION_KEY
 from test_chat_tool_settings_ui_automation import choose
@@ -213,12 +214,40 @@ def test_cdp_and_origin_validation_enforces_loopback_only():
 
     with pytest.raises(ValueError):
         chatgpt_web_reader.validate_allowed_origins(["https://evil.example.com"])
+    for bad_origin in (
+        "http://127.0.0.1:0",
+        "https://127.0.0.1:0",
+        "http://localhost:0",
+        "http://127.0.0.1:99999",
+        "http://127.0.0.1:abc",
+    ):
+        with pytest.raises(ValueError):
+            chatgpt_web_reader.validate_allowed_origins([bad_origin])
 
-    allowed = chatgpt_web_reader.validate_allowed_origins(["http://127.0.0.1:18080"])
+    allowed = chatgpt_web_reader.validate_allowed_origins(["http://127.0.0.1:18080", "http://127.0.0.1"])
+    assert ("http", "127.0.0.1", 80) in allowed
     assert chatgpt_web_reader.is_allowed_page_url("https://chatgpt.com/c/abc-123", allowed)
     assert chatgpt_web_reader.is_allowed_page_url("http://127.0.0.1:18080/c/abc-123", allowed)
     assert not chatgpt_web_reader.is_allowed_page_url("http://chatgpt.com/c/abc-123", allowed)
     assert not chatgpt_web_reader.is_allowed_page_url("https://example.com/c/abc-123", allowed)
+    # Port 0 and invalid ports must be rejected safely without raising ValueError or normalizing to 80/443.
+    for bad_page in (
+        "http://127.0.0.1:0/c/abc-123",
+        "https://chatgpt.com:0/c/abc-123",
+        "http://127.0.0.1:99999/c/abc-123",
+        "https://chatgpt.com:99999/c/abc-123",
+        "http://127.0.0.1:notaport/c/abc-123",
+    ):
+        assert not chatgpt_web_reader.is_allowed_page_url(bad_page, allowed)
+    res_bad_page = chatgpt_web_reader.read_chatgpt_web_answer(
+        receipt=None,
+        question="port check",
+        cdp_url="http://127.0.0.1:9222",
+        page_url="http://127.0.0.1:99999/c/abc-123",
+        allowed_origins=["http://127.0.0.1:18080"],
+    )
+    assert res_bad_page["status"] == "unverified"
+    assert res_bad_page["reason"] == "disallowed_page_url"
     assert chatgpt_web_reader.extract_session_id("https://chatgpt.com/c/6789_abc-def") == "6789_abc-def"
     assert chatgpt_web_reader.extract_session_id("https://chatgpt.com/g/g-123/c/sess_99") == "sess_99"
 
@@ -330,13 +359,29 @@ def test_store_reconcile_desktop_web_answer_idempotency_conflict_and_fencing(tmp
     assert store.reconcile_desktop_web_answer(second_receipt, wrong_session_second)["outcome"] == "rejected"
     assert store.load_turns("chat-a")[1]["request_status"] == "unknown"
 
+    # Turn index > 0 must strictly require receipt["session"] == prior (missing or None is rejected).
+    missing_session_receipt = {k: v for k, v in second_receipt.items() if k != "session"}
+    none_session_receipt = dict(second_receipt, session=None)
     right_session_second = dict(
         wrong_session_second,
         session=dict(wrong_session_second["session"], id="conv-abc-1"),
     )
+    assert store.reconcile_desktop_web_answer(missing_session_receipt, right_session_second)["outcome"] == "rejected"
+    assert store.reconcile_desktop_web_answer(none_session_receipt, right_session_second)["outcome"] == "rejected"
+    assert store.load_turns("chat-a")[1]["request_status"] == "unknown"
+
     assert store.reconcile_desktop_web_answer(second_receipt, right_session_second)["outcome"] == "saved"
     assert len(store.load_turns("chat-a")) == 2
     assert store.load_turns("chat-a")[1]["request_status"] == "done"
+
+    # Repeat readback on already-done turn index > 0: identical returns already_saved,
+    # different session ID returns conflict (not rejected) and preserves original data.
+    assert store.reconcile_desktop_web_answer(second_receipt, right_session_second)["outcome"] == "already_saved"
+    conflict_second = store.reconcile_desktop_web_answer(second_receipt, wrong_session_second)
+    assert conflict_second["outcome"] == "conflict"
+    assert conflict_second["reason"] == "session_mismatch"
+    assert store.load_turns("chat-a")[1]["web_session"]["id"] == "conv-abc-1"
+    assert store.load_turns("chat-a")[1]["answer_md"] == "第二轮回答"
 
     # After clear (revision increments), late reconciliation from old revision must be rejected.
     clear_op = store.begin_clear_operation("chat-a", idempotency_key="clear-1")
@@ -582,6 +627,15 @@ def test_desktop_wx_readback_streaming_switch_chat_preserve_focus_reopen_and_ded
             assert frame.input_edit.HasFocus()
             assert not peer.load_turns(chat_b)
 
+            # Switch back to in-memory archived chat A directly WITHOUT calling _load_state():
+            # _show_admitted_web_turn must have refreshed the in-memory archive in place.
+            assert frame._show_history_chat(chat_a)
+            wx.Yield()
+            in_mem_turns_a = frame._get_view_turns()
+            assert len(in_mem_turns_a) == 1
+            assert tail_1 in in_mem_turns_a[0]["answer_md"]
+            assert any("读取结果总览" in row for row in frame.answer_list.GetStrings())
+
             # Flush & reload state to simulate reopening history from SQLite.
             frame._flush_chat_state_save()
             frame._load_state()
@@ -774,9 +828,10 @@ def test_desktop_wx_readback_conflict_and_clear_fencing(frame, monkeypatch, wait
             assert peer.load_turns(chat_id)[0]["answer_md"] == "原始正文 V1"
             assert peer.load_turns(chat_id)[0]["web_session"]["id"] == "sess-fence-1"
 
-            # 3. Clear chat while readback is in flight: late result is rejected and does not revive cleared turns.
+            # 3. Clear chat while readback is in flight: late result is rejected, does not revive
+            # cleared turns, and does not pollute the new generation's status bar.
             chat_clear = _new_chat(frame)
-            frame.chat_store.admit_chatgpt_web_request(
+            clear_receipt = frame.chat_store.admit_chatgpt_web_request(
                 chat_id=chat_clear,
                 revision=1,
                 device_id="mc-desktop",
@@ -785,6 +840,8 @@ def test_desktop_wx_readback_conflict_and_clear_fencing(frame, monkeypatch, wait
                 settings={"model": "gpt-5", "effort": "low"},
                 desktop=True,
             )
+            frame._show_admitted_web_turn(clear_receipt)
+            wx.Yield()
             started_late, _ = frame._read_chatgpt_web_answer_for_turn(
                 chat_clear, 0, cdp_url=cdp_url, page_url=delayed_url, timeout=15,
                 allowed_origins=[srv.origin], poll_interval=0.2, stability_checks=2,
@@ -792,8 +849,506 @@ def test_desktop_wx_readback_conflict_and_clear_fencing(frame, monkeypatch, wait
             assert started_late
             clear_op = peer.begin_clear_operation(chat_clear, idempotency_key="clear-in-flight")
             assert clear_op["revision"] == 2
+            frame.SetStatusText("新代次状态保持不变")
             wait_for_wx(lambda: not frame._desktop_web_reads, "late readback finished", timeout=20)
             wx.Yield()
             assert peer.load_turns(chat_clear) == []
+            assert frame.GetStatusBar().GetStatusText() == "新代次状态保持不变"
+    finally:
+        srv.close()
+
+
+def test_real_cdp_auto_discovery_mixed_gates_hidden_turnstile_and_complex_markdown():
+    srv = _SimulatedChatGPTServer()
+    try:
+        q_auto = "无参自动发现与复杂排版测试 [AUTO-MD-01]"
+        q_dup = "多标签页重复问题 [DUP-TAB-02]"
+
+        cf_url = srv.set_page(
+            "/c/sess-mixed-cf",
+            _conversation_html(
+                "Just a moment...",
+                "",
+                extra_body='<div id="challenge-running">Checking if the site connection is secure...</div>',
+            ),
+        )
+        login_url = srv.set_page(
+            "/c/sess-mixed-login",
+            _conversation_html(
+                "ChatGPT",
+                "",
+                extra_body='<button data-testid="login-button">Log in</button>',
+            ),
+        )
+        old_mismatch_url = srv.set_page(
+            "/c/sess-old-unrelated",
+            _conversation_html(
+                "ChatGPT",
+                """
+                <div data-message-author-role="user"><div class="whitespace-pre-wrap">旧会话中的其他问题</div></div>
+                <div data-message-author-role="assistant"><div class="markdown"><p>旧回答</p></div></div>
+                """,
+            ),
+        )
+
+        # Case A: Mixed Cloudflare + Login tabs with no page_url -> immediate needs_manual_action (no timeout wait).
+        with _isolated_cdp_chrome([cf_url, login_url]) as cdp_url:
+            t0 = time.monotonic()
+            res = chatgpt_web_reader.read_chatgpt_web_answer(
+                receipt=None,
+                question=q_auto,
+                cdp_url=cdp_url,
+                allowed_origins=[srv.origin],
+                timeout=8.0,
+                poll_interval=0.2,
+                stability_checks=1,
+            )
+            elapsed = time.monotonic() - t0
+            assert res["status"] == "needs_manual_action"
+            assert res["reason"] == "cloudflare_challenge"
+            assert elapsed < 4.0
+
+        # Case B: Unrelated old session tab + Login tab -> immediate login_required (not masked by question_mismatch).
+        with _isolated_cdp_chrome([old_mismatch_url, login_url]) as cdp_url:
+            res = chatgpt_web_reader.read_chatgpt_web_answer(
+                receipt=None,
+                question=q_auto,
+                cdp_url=cdp_url,
+                allowed_origins=[srv.origin],
+                timeout=8.0,
+                poll_interval=0.2,
+                stability_checks=1,
+            )
+            assert res["status"] == "needs_manual_action"
+            assert res["reason"] == "login_required"
+
+        # Case C: Auto-discovery (no page_url) + hidden Turnstile input/iframe on normal logged-in chat
+        # + complex DOM -> Markdown edges + multi-tab ambiguous_session.
+        complex_md_html = """
+        <div class="markdown prose">
+          <p>Hello<strong> world </strong>again and use <em>fast </em>mode with old<del> value </del>new.</p>
+          <p>Links: <a href="https://en.wikipedia.org/wiki/Python_(programming_language)">Python Wiki</a> and <a href="/docs/guide">相对指南</a>.</p>
+          <pre data-language="python"><div data-testid="code-header"><span>python</span><button data-testid="copy-code-button">复制代码</button></div><button>Copy</button>def raw_pre():
+    return 42
+</pre>
+          <ul>
+            <li>父列表项
+              <div>
+                <ul>
+                  <li>包装嵌套子项 A</li>
+                  <li>包装嵌套子项 B</li>
+                </ul>
+              </div>
+            </li>
+            <li>含代码块与空行的列表项
+              <pre><code class="language-python">x = 1
+
+
+y = 2
+</code></pre>
+            </li>
+          </ul>
+          <table>
+            <thead><tr><th>字段</th><th>说明</th></tr></thead>
+            <tbody>
+              <tr><td>status</td><td>ok | fail</td></tr>
+              <tr><td>count</td><td>2</td></tr>
+            </tbody>
+          </table>
+        </div>
+        """
+        hidden_turnstile_page = srv.set_page(
+            "/c/sess-auto-target",
+            _conversation_html(
+                "ChatGPT - 安全验证讨论",
+                f"""
+                <div data-message-author-role="user"><div class="whitespace-pre-wrap">{q_auto}</div></div>
+                <div data-message-author-role="assistant">{complex_md_html}</div>
+                """,
+                extra_body=(
+                    '<input type="hidden" name="cf-turnstile-response" value="tok">'
+                    '<iframe src="https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile" style="display:none"></iframe>'
+                    '<iframe src="https://challenges.cloudflare.com/turnstile-zero" style="width:0;height:0;border:0"></iframe>'
+                ),
+            ),
+        )
+        dup_tab_1 = srv.set_page(
+            "/c/sess-dup-a",
+            _conversation_html(
+                "ChatGPT",
+                f"""
+                <div data-message-author-role="user"><div class="whitespace-pre-wrap">{q_dup}</div></div>
+                <div data-message-author-role="assistant"><div class="markdown"><p>回答 A</p></div></div>
+                """,
+            ),
+        )
+        dup_tab_2 = srv.set_page(
+            "/c/sess-dup-b",
+            _conversation_html(
+                "ChatGPT",
+                f"""
+                <div data-message-author-role="user"><div class="whitespace-pre-wrap">{q_dup}</div></div>
+                <div data-message-author-role="assistant"><div class="markdown"><p>回答 B</p></div></div>
+                """,
+            ),
+        )
+
+        with _isolated_cdp_chrome([old_mismatch_url, hidden_turnstile_page, dup_tab_1, dup_tab_2]) as cdp_url:
+            # Auto-discovery without page_url finds sess-auto-target and is NOT blocked by hidden Turnstile.
+            auto_res = chatgpt_web_reader.read_chatgpt_web_answer(
+                receipt=None,
+                question=q_auto,
+                cdp_url=cdp_url,
+                allowed_origins=[srv.origin],
+                timeout=10.0,
+                poll_interval=0.1,
+                stability_checks=2,
+            )
+            assert auto_res["status"] == "ok", auto_res
+            assert auto_res["session"]["id"] == "sess-auto-target"
+            md = auto_res["answer"]
+
+            # Inline boundary spaces preserved.
+            assert "Hello **world** again" in md
+            assert "use *fast* mode" in md
+            assert "old ~~value~~ new." in md
+            # Parenthesized URL escaped and relative URL resolved against page origin.
+            assert "[Python Wiki](https://en.wikipedia.org/wiki/Python_%28programming_language%29)" in md
+            assert f"[相对指南]({srv.origin}/docs/guide)" in md
+            # <pre> without <code> excludes button chrome noise.
+            assert "```python\ndef raw_pre():\n    return 42\n```" in md
+            assert "复制代码" not in md
+            assert "Copy" not in md
+            # Wrapped nested list <div><ul> properly indented.
+            assert "- 父列表项\n    - 包装嵌套子项 A\n    - 包装嵌套子项 B" in md
+            # Code block inside list preserves consecutive blank lines.
+            assert "    ```python\n    x = 1\n\n\n    y = 2\n    ```" in md
+            # Table rendered with escaped pipe.
+            assert "| 字段 | 说明 |" in md
+            assert "| --- | --- |" in md
+            assert "| status | ok \\| fail |" in md
+            assert "| count | 2 |" in md
+
+            # Multi-tab duplicate question without page_url or expected_session_id -> ambiguous_session.
+            amb_res = chatgpt_web_reader.read_chatgpt_web_answer(
+                receipt=None,
+                question=q_dup,
+                cdp_url=cdp_url,
+                allowed_origins=[srv.origin],
+                timeout=5.0,
+                poll_interval=0.1,
+                stability_checks=1,
+            )
+            assert amb_res["status"] == "unverified"
+            assert amb_res["reason"] == "ambiguous_session"
+    finally:
+        srv.close()
+
+
+def test_reader_final_sample_convergence_and_deadline_budget(monkeypatch):
+    # 1. Tight window (timeout=0.5, poll_interval=0.4, stability_checks=2): even when sleeping
+    # reaches deadline after sample 1, a final sample still runs and converges to ok.
+    clock = {"t": 100.0}
+
+    def fake_monotonic():
+        return clock["t"]
+
+    def fake_sleep(seconds):
+        clock["t"] += max(0.0, seconds)
+
+    inspect_calls = []
+
+    def fake_inspect(_ws, _port, _deadline):
+        inspect_calls.append(clock["t"])
+        clock["t"] += 0.12  # sample 1 ends at 100.12; sleep(0.38) reaches deadline 100.50
+        return {
+            "url": "https://chatgpt.com/c/sess-tight",
+            "title": "ChatGPT",
+            "readyState": "complete",
+            "cloudflareChallenge": False,
+            "loginRequired": False,
+            "isStreaming": False,
+            "hasStopButton": False,
+            "conversationIdAttr": "sess-tight",
+            "messages": [
+                {"role": "user", "text": "短窗口问题", "markdown": "", "streaming": False},
+                {"role": "assistant", "text": "", "markdown": "收敛回答", "streaming": False},
+            ],
+        }
+
+    monkeypatch.setattr(chatgpt_web_reader.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(chatgpt_web_reader.time, "sleep", fake_sleep)
+    monkeypatch.setattr(
+        chatgpt_web_reader,
+        "cdp_http_json",
+        lambda *_a, **_kw: [
+            {"type": "page", "url": "https://chatgpt.com/c/sess-tight", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/page/1"}
+        ],
+    )
+    monkeypatch.setattr(chatgpt_web_reader, "_inspect_target", fake_inspect)
+
+    res = chatgpt_web_reader.read_chatgpt_web_answer(
+        receipt=None,
+        question="短窗口问题",
+        cdp_url="http://127.0.0.1:9222",
+        timeout=0.5,
+        poll_interval=0.4,
+        stability_checks=2,
+    )
+    assert res["status"] == "ok"
+    assert res["answer"] == "收敛回答"
+    assert len(inspect_calls) == 2
+
+    # 2. Multiple hanging candidate tabs must respect deadline without exceeding timeout budget.
+    clock["t"] = 200.0
+    connect_timeouts = []
+
+    def fake_connect(_ws, _port, *, timeout=5.0):
+        connect_timeouts.append(timeout)
+        clock["t"] += timeout
+        raise TimeoutError("simulated connect hang")
+
+    monkeypatch.setattr(chatgpt_web_reader, "cdp_connect", fake_connect)
+    monkeypatch.undo()
+    monkeypatch.setattr(chatgpt_web_reader.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(chatgpt_web_reader.time, "sleep", fake_sleep)
+    monkeypatch.setattr(chatgpt_web_reader, "cdp_connect", fake_connect)
+    monkeypatch.setattr(
+        chatgpt_web_reader,
+        "cdp_http_json",
+        lambda *_a, **_kw: [
+            {"type": "page", "url": f"https://chatgpt.com/c/hang-{i}", "webSocketDebuggerUrl": f"ws://127.0.0.1:9222/page/{i}"}
+            for i in range(4)
+        ],
+    )
+
+    res_hang = chatgpt_web_reader.read_chatgpt_web_answer(
+        receipt=None,
+        question="挂起测试",
+        cdp_url="http://127.0.0.1:9222",
+        timeout=0.6,
+        poll_interval=0.2,
+        stability_checks=2,
+    )
+    assert res_hang["status"] == "unverified"
+    assert res_hang["reason"] == "page_inspect_failed"
+    assert len(connect_timeouts) == 1
+    assert connect_timeouts[0] <= 0.61
+
+
+def test_desktop_wx_repeat_turn0_no_page_url_guards_menu_retry_and_worker_cleanup(
+    frame, monkeypatch, wait_for_wx
+):
+    monkeypatch.delenv("MC_LOCAL_WEB_CHAT_TEST", raising=False)
+    frame.Show()
+    choose(frame.tool_combo, "ChatGPT 网页版")
+    chat_id = _new_chat(frame)
+    q0 = "第0轮无page_url重复读取 [TURN0-LOCK]"
+    receipt = frame.chat_store.admit_chatgpt_web_request(
+        chat_id=chat_id,
+        revision=1,
+        device_id="mc-desktop",
+        client_send_id="turn0-lock-1",
+        text=q0,
+        settings={"model": "gpt-5", "effort": "high"},
+        desktop=True,
+    )
+    frame._show_admitted_web_turn(receipt)
+    wx.Yield()
+
+    # 1. Context menu binds to menu (not ChatFrame), destroys menu on PopupMenu error, and honors deferred navigation guard.
+    q_row = next(i for i, meta in enumerate(frame.answer_meta) if meta[0] == "question")
+    frame.answer_list.SetSelection(q_row)
+    frame._chat_navigation_answer_rows_deferred = True
+    assert frame._selected_chatgpt_web_readback_target(q_row) is None
+    frame._chat_navigation_answer_rows_deferred = False
+    assert frame._selected_chatgpt_web_readback_target(q_row) == (chat_id, 0)
+
+    frame_bind_calls = []
+    orig_frame_bind = frame.Bind
+    monkeypatch.setattr(frame, "Bind", lambda *a, **kw: (frame_bind_calls.append((a, kw)), orig_frame_bind(*a, **kw))[1])
+    destroyed_menus = []
+    orig_menu_destroy = wx.Menu.Destroy
+
+    def tracked_destroy(menu_self):
+        destroyed_menus.append(menu_self)
+        return orig_menu_destroy(menu_self)
+
+    monkeypatch.setattr(wx.Menu, "Destroy", tracked_destroy)
+    captured_menus = []
+
+    def fake_popup(menu):
+        captured_menus.append(menu)
+        labels = [item.GetItemLabelText() for item in menu.GetMenuItems()]
+        assert "从 ChatGPT 网页读取回答" in labels
+        raise RuntimeError("abort popup")
+
+    monkeypatch.setattr(frame, "PopupMenu", fake_popup)
+    with pytest.raises(RuntimeError, match="abort popup"):
+        frame._show_answer_menu()
+    assert not frame_bind_calls
+    assert len(captured_menus) == 1
+    assert captured_menus[0] in destroyed_menus
+
+    # Verify clicking the menu-bound readback item dispatches to _read_chatgpt_web_answer_for_turn.
+    menu_dispatched = []
+    orig_read_method = frame._read_chatgpt_web_answer_for_turn
+    monkeypatch.setattr(
+        frame,
+        "_read_chatgpt_web_answer_for_turn",
+        lambda cid, tidx, **kw: (menu_dispatched.append((cid, tidx)), (True, ""))[1],
+    )
+
+    def fake_popup_click(menu):
+        read_item = next(item for item in menu.GetMenuItems() if item.GetItemLabelText() == "从 ChatGPT 网页读取回答")
+        evt = wx.CommandEvent(wx.wxEVT_MENU, read_item.GetId())
+        assert menu.ProcessEvent(evt)
+        return True
+
+    monkeypatch.setattr(frame, "PopupMenu", fake_popup_click)
+    frame._show_answer_menu()
+    assert menu_dispatched == [(chat_id, 0)]
+    assert not frame_bind_calls
+    assert len(destroyed_menus) == 2
+    monkeypatch.setattr(frame, "_read_chatgpt_web_answer_for_turn", orig_read_method)
+    monkeypatch.setattr(wx.Menu, "Destroy", orig_menu_destroy)
+    monkeypatch.setattr(frame, "Bind", orig_frame_bind)
+
+    # 2. Entry guards: _closing, _clear_pending_for, and main-thread busy_timeout(0) lock rejection.
+    frame._closing = True
+    ok_closing, _ = frame._read_chatgpt_web_answer_for_turn(chat_id, 0)
+    frame._closing = False
+    assert not ok_closing
+    assert not frame._desktop_web_workers
+
+    pending_clear = getattr(frame, "_shortcut_clear_pending", None)
+    if pending_clear is None:
+        pending_clear = frame._shortcut_clear_pending = {}
+    pending_clear[chat_id] = "clear-guard-1"
+    ok_clear, _ = frame._read_chatgpt_web_answer_for_turn(chat_id, 0)
+    pending_clear.pop(chat_id, None)
+    assert not ok_clear
+    assert not frame._desktop_web_workers
+
+    busy_timeouts_seen = []
+    orig_busy_timeout = frame.chat_store.busy_timeout
+
+    @contextlib.contextmanager
+    def tracked_busy_timeout(seconds):
+        busy_timeouts_seen.append(seconds)
+        with orig_busy_timeout(seconds):
+            yield
+
+    monkeypatch.setattr(frame.chat_store, "busy_timeout", tracked_busy_timeout)
+    blocker = sqlite3.connect(frame.chat_store.db_path, timeout=5.0, isolation_level=None)
+    try:
+        blocker.execute("PRAGMA locking_mode=EXCLUSIVE")
+        blocker.execute("BEGIN EXCLUSIVE")
+        blocker.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('__lock_test__', '1')")
+        t0 = time.monotonic()
+        ok_locked, msg_locked = frame._read_chatgpt_web_answer_for_turn(chat_id, 0)
+        elapsed = time.monotonic() - t0
+        assert not ok_locked
+        assert "回执" in msg_locked
+        assert elapsed < 1.0
+        assert 0 in busy_timeouts_seen
+        assert not frame._desktop_web_workers
+    finally:
+        try:
+            blocker.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        try:
+            blocker.execute("PRAGMA locking_mode=NORMAL")
+            blocker.execute("SELECT 1").fetchall()
+        except sqlite3.Error:
+            pass
+        blocker.close()
+        monkeypatch.setattr(frame.chat_store, "busy_timeout", orig_busy_timeout)
+
+    # 3. Worker process cleanup on close(): real DesktopWebReadWorker terminates cleanly with no orphan.
+    real_worker = web_chat_worker.DesktopWebReadWorker(timeout=20)
+    frame._desktop_web_workers.add(real_worker)
+    try:
+        assert real_worker.wait_ready()
+        assert real_worker.process.poll() is None
+    finally:
+        for tracked in list(frame._desktop_web_workers):
+            frame._desktop_web_workers.discard(tracked)
+            tracked.close()
+    assert real_worker.process.poll() is not None
+    assert not frame._desktop_web_workers
+
+    # 4. SQLite write-lock retry during background reconcile + repeat readback of turn 0 WITHOUT page_url
+    # when Chrome has two tabs containing the same question.
+    srv = _SimulatedChatGPTServer()
+    try:
+        sess_orig_url = srv.set_page(
+            "/c/sess-turn0-orig",
+            _conversation_html(
+                "ChatGPT",
+                f"""
+                <div data-message-author-role="user"><div class="whitespace-pre-wrap">{q0}</div></div>
+                <div data-message-author-role="assistant"><div class="markdown"><p>第0轮原始回答</p></div></div>
+                """,
+            ),
+        )
+        sess_clone_url = srv.set_page(
+            "/c/sess-turn0-clone",
+            _conversation_html(
+                "ChatGPT",
+                f"""
+                <div data-message-author-role="user"><div class="whitespace-pre-wrap">{q0}</div></div>
+                <div data-message-author-role="assistant"><div class="markdown"><p>另一个标签页的同名回答</p></div></div>
+                """,
+            ),
+        )
+        with _isolated_cdp_chrome([sess_orig_url, sess_clone_url]) as cdp_url:
+            orig_reconcile = frame.chat_store.reconcile_desktop_web_answer
+            busy_attempts = {"count": 0}
+
+            def flaky_reconcile(*args, **kwargs):
+                if busy_attempts["count"] < 2:
+                    busy_attempts["count"] += 1
+                    err = sqlite3.OperationalError("database is locked")
+                    err.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                    raise err
+                return orig_reconcile(*args, **kwargs)
+
+            monkeypatch.setattr(frame.chat_store, "reconcile_desktop_web_answer", flaky_reconcile)
+            started_first, err_first = frame._read_chatgpt_web_answer_for_turn(
+                chat_id,
+                0,
+                cdp_url=cdp_url,
+                page_url=sess_orig_url,
+                timeout=15,
+                allowed_origins=[srv.origin],
+                poll_interval=0.1,
+                stability_checks=1,
+            )
+            assert started_first and not err_first
+            wait_for_wx(lambda: not frame._desktop_web_reads, "retry reconcile completed", timeout=20)
+            wx.Yield()
+            assert busy_attempts["count"] == 2
+            assert frame.chat_store.load_turns(chat_id)[0]["request_status"] == "done"
+            assert frame.chat_store.load_turns(chat_id)[0]["web_session"]["id"] == "sess-turn0-orig"
+            monkeypatch.setattr(frame.chat_store, "reconcile_desktop_web_answer", orig_reconcile)
+
+            # Repeat readback WITHOUT page_url: uses saved web_session.id ("sess-turn0-orig") to lock
+            # original session despite the second tab having the same question -> already_saved (not ambiguous_session).
+            started_repeat, err_repeat = frame._read_chatgpt_web_answer_for_turn(
+                chat_id,
+                0,
+                cdp_url=cdp_url,
+                timeout=15,
+                allowed_origins=[srv.origin],
+                poll_interval=0.1,
+                stability_checks=1,
+            )
+            assert started_repeat and not err_repeat
+            wait_for_wx(lambda: not frame._desktop_web_reads, "turn0 no-page-url repeat", timeout=20)
+            wx.Yield()
+            assert "一致" in frame.GetStatusBar().GetStatusText()
+            assert len(frame.chat_store.load_turns(chat_id)) == 1
     finally:
         srv.close()

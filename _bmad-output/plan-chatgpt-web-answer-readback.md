@@ -121,16 +121,16 @@ context:
 
 **Code review complete.** 0 `decision-needed`, 11 `patch`, 0 `defer`, 0 rejected.（`quick` lens；范围 `147d9e3`..`6aeed1e`，9 files，+2400/-0；严重度分布：High 2 / Medium 8 / Low 1）
 
-- [ ] [Review][Patch] 高，多标签页混合 Cloudflare 挑战与登录页（或同时存在不匹配旧会话页与拦截页）时未立即返回 `needs_manual_action`，而是空等至超时或早退误报 `question_mismatch`。[chatgpt_web_reader.py:873-934]
-- [ ] [Review][Patch] 高，Cloudflare DOM 选择器未检查元素可见性或页面是否已有消息节点，正常已登录对话页若存在隐藏的 Turnstile `input`/`iframe` 会被误拦截阻断读取。[chatgpt_web_reader.py:194-217]
-- [ ] [Review][Patch] 中，重复读取第 0 轮时忽略当前轮次已保存的 `web_session.id`，无 `page_url` 的真实菜单入口在多标签页场景下无法锁定原会话并误报 `ambiguous_session`。[mc_frame_requests.py:236-237]
-- [ ] [Review][Patch] 中，后台读取回调 `project()` 写状态栏未校验当前可见轮次的 `revision` 与 `client_send_id`，清空聊天后旧代次迟到提示会污染新代次 UI 状态。[mc_frame_requests.py:240-250]
-- [ ] [Review][Patch] 中，wx 主线程读取回执未用 `store.busy_timeout(0)` 防写锁阻塞（默认 5 秒），且入口缺少 `_closing` 与 `_clear_pending_for(owner)` 门禁。[mc_frame_requests.py:178-214]
-- [ ] [Review][Patch] 中，第 2 轮及以后已 `done` 轮次重复读取会话不一致时因前置校验误返回 `rejected` 而非 `conflict`，且 `index > 0` 时未像 `complete_desktop_web` 一样严格校验 `receipt.get("session") == prior`。[chat_store.py:1674-1698]
-- [ ] [Review][Patch] 中，流式/稳定性等待在末次休眠后直接判超时跳过最终采样，且多候选标签页循环未检查 `deadline` 导致连接可超支 `timeout`。[chatgpt_web_reader.py:648, 840, 984-1002, 1037-1056]
-- [ ] [Review][Patch] 中，DOM→Markdown 转换在无 `<code>` 的 `<pre>`、列表内嵌代码块/包装嵌套列表、含括号或相对链接以及行内格式边界存在正文失真。[chatgpt_web_reader.py:294-375, 419-437]
-- [ ] [Review][Patch] 中，回答右键菜单事件持续绑定在 `ChatFrame` 上造成泄漏，且 `_selected_chatgpt_web_readback_target` 缺少 `_chat_navigation_answer_rows_deferred` 延迟导航保护。[mc_frame_answers.py:63-99]
-- [ ] [Review][Patch] 中，端到端测试 12 次调用全部显式传 `page_url`，未覆盖真实 UI 无参自动发现路径，且缺少 Worker 关闭回收、SQLite 写锁重试、内存归档切回刷新与表格提取验证。[tests/test_chatgpt_web_answer_readback.py:2047-2419]
-- [ ] [Review][Patch] 低，`is_allowed_page_url` 未捕获非法端口 `ValueError` 且与 `validate_allowed_origins` 将端口 `0` 静默归一化为端口 `80`。[chatgpt_web_reader.py:84, 102, 716, 766]
+- [x] [Review][Patch] 高，多标签页混合 Cloudflare 挑战与登录页（或同时存在不匹配旧会话页与拦截页）时未立即返回 `needs_manual_action`，而是空等至超时或早退误报 `question_mismatch`。[chatgpt_web_reader.py:873-934] — 已修复：无匹配页且无加载中可用页时立即优先返回 `cloudflare_challenge` / `login_required`，并补充自动化回归。
+- [x] [Review][Patch] 高，Cloudflare DOM 选择器未检查元素可见性或页面是否已有消息节点，正常已登录对话页若存在隐藏的 Turnstile `input`/`iframe` 会被误拦截阻断读取。[chatgpt_web_reader.py:194-217] — 已修复：区分可见挑战元素与被动特征，被动选择器/标题/正文仅在 `messageNodes.length === 0` 生效，隐藏 `input`/`iframe` 不再误判。
+- [x] [Review][Patch] 中，重复读取第 0 轮时忽略当前轮次已保存的 `web_session.id`，无 `page_url` 的真实菜单入口在多标签页场景下无法锁定原会话并误报 `ambiguous_session`。[mc_frame_requests.py:236-237] — 已修复：无 `prior_session` 时回退使用 `receipt["web_session"]["id"]` 作为 `expected_session_id`。
+- [x] [Review][Patch] 中，后台读取回调 `project()` 写状态栏未校验当前可见轮次的 `revision` 与 `client_send_id`，清空聊天后旧代次迟到提示会污染新代次 UI 状态。[mc_frame_requests.py:240-250] — 已修复：`project()` 增加 `target_turn_is_current()` 校验当前可见聊天与目标轮次的 `revision`/`client_send_id` 及数据库最新代次，过期拒收不写状态栏。
+- [x] [Review][Patch] 中，wx 主线程读取回执未用 `store.busy_timeout(0)` 防写锁阻塞（默认 5 秒），且入口缺少 `_closing` 与 `_clear_pending_for(owner)` 门禁。[mc_frame_requests.py:178-214] — 已修复：入口增加 `_closing` 与 `_clear_pending_for(owner)` 门禁，主线程 `load_desktop_web_receipt` 包裹 `with store.busy_timeout(0):`。
+- [x] [Review][Patch] 中，第 2 轮及以后已 `done` 轮次重复读取会话不一致时因前置校验误返回 `rejected` 而非 `conflict`，且 `index > 0` 时未像 `complete_desktop_web` 一样严格校验 `receipt.get("session") == prior`。[chat_store.py:1674-1698] — 已修复：严格校验 `receipt.get("session") == prior`，且在 `status == "done"` 分支先核对既有 `web_session.id` 与 `answer_md` 返回 `already_saved`/`conflict`，仅对 `unknown` 执行 `prior` 拒收。
+- [x] [Review][Patch] 中，流式/稳定性等待在末次休眠后直接判超时跳过最终采样，且多候选标签页循环未检查 `deadline` 导致连接可超支 `timeout`。[chatgpt_web_reader.py:648, 840, 984-1002, 1037-1056] — 已修复：引入 `did_final_sample` 允许休眠后末次采样收敛，并在候选页循环与 `_inspect_target`/`cdp_connect` 中严格受剩余 `deadline` 约束。
+- [x] [Review][Patch] 中，DOM→Markdown 转换在无 `<code>` 的 `<pre>`、列表内嵌代码块/包装嵌套列表、含括号或相对链接以及行内格式边界存在正文失真。[chatgpt_web_reader.py:294-375, 419-437] — 已修复：补齐无 `<code>` 的 `<pre>` 装饰过滤、统一列表相对缩进（支持 `<div><ul>` 包装嵌套与列表内代码块保留空行）、相对 URL 解析与括号转义、行内格式边界空格保留。
+- [x] [Review][Patch] 中，回答右键菜单事件持续绑定在 `ChatFrame` 上造成泄漏，且 `_selected_chatgpt_web_readback_target` 缺少 `_chat_navigation_answer_rows_deferred` 延迟导航保护。[mc_frame_answers.py:63-99] — 已修复：改用 `menu.Bind(...)` + `try/finally: menu.Destroy()`，并在 `_selected_chatgpt_web_readback_target` 入口增加 `_chat_navigation_answer_rows_deferred` 保护。
+- [x] [Review][Patch] 中，端到端测试 12 次调用全部显式传 `page_url`，未覆盖真实 UI 无参自动发现路径，且缺少 Worker 关闭回收、SQLite 写锁重试、内存归档切回刷新与表格提取验证。[tests/test_chatgpt_web_answer_readback.py:2047-2419] — 已修复：补齐无 `page_url` 自动发现、多标签页 `ambiguous_session`、无 `page_url` 第 0 轮重复读取、Worker 关闭回收、SQLite 写锁重试、内存归档直切刷新与 `<table>` 等全部回归测试。
+- [x] [Review][Patch] 低，`is_allowed_page_url` 未捕获非法端口 `ValueError` 且与 `validate_allowed_origins` 将端口 `0` 静默归一化为端口 `80`。[chatgpt_web_reader.py:84, 102, 716, 766] — 已修复：统一使用 `_extract_valid_port` 捕获 `ValueError` 并拒绝端口 `0` 及非法端口。
 
 Rejected: 无。

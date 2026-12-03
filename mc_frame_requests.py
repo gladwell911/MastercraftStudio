@@ -187,6 +187,8 @@ class ChatRequestsMixin:
         poll_interval=0.4,
         stability_checks=2,
     ):
+        if getattr(self, "_closing", False):
+            return False, "窗口正在关闭。"
         owner = str(chat_id or "").strip()
         try:
             index = int(turn_index)
@@ -197,6 +199,12 @@ class ChatRequestsMixin:
             visible = self._visible_answer_owner_chat_id() if hasattr(self, "_visible_answer_owner_chat_id") else self._visible_clear_owner()
             return bool(visible and visible == owner)
 
+        if owner and self._clear_pending_for(owner):
+            msg = "当前聊天正在清空，请稍后再试。"
+            if target_is_visible():
+                self.SetStatusText(msg)
+            return False, msg
+
         if not self._chat_store_enabled or not self.chat_store:
             msg = "网页聊天存储不可用。"
             if target_is_visible():
@@ -205,7 +213,8 @@ class ChatRequestsMixin:
 
         store = self.chat_store
         try:
-            receipt = store.load_desktop_web_receipt(owner, index)
+            with store.busy_timeout(0):
+                receipt = store.load_desktop_web_receipt(owner, index)
         except sqlite3.Error:
             msg = "暂时无法读取该轮次的网页回执。"
             if target_is_visible():
@@ -234,8 +243,33 @@ class ChatRequestsMixin:
             return False, msg
 
         prior_session = receipt.get("session") if isinstance(receipt.get("session"), dict) else None
-        expected_session_id = str(prior_session.get("id") or "").strip() if prior_session else None
+        current_session = receipt.get("web_session") if isinstance(receipt.get("web_session"), dict) else None
+        expected_session_id = str((prior_session or current_session or {}).get("id") or "").strip() or None
         worker = None
+
+        def target_turn_is_current() -> bool:
+            if not target_is_visible() or self._clear_pending_for(owner):
+                return False
+            chat = self._current_chat_state if self.view_mode != "history" else self._find_archived_chat(owner)
+            if isinstance(chat, dict):
+                chat_rev = chat.get("revision")
+                if chat_rev is not None and int(chat_rev) != receipt["revision"]:
+                    return False
+            turns = self._get_view_turns()
+            if not (0 <= index < len(turns)) or not isinstance(turns[index], dict):
+                return False
+            turn = turns[index]
+            if turn.get("revision") != receipt["revision"] or turn.get("client_send_id") != receipt["client_send_id"]:
+                return False
+            try:
+                with store.busy_timeout(0):
+                    summary = store.load_chat_summary(owner)
+            except sqlite3.Error:
+                pass
+            else:
+                if summary is None or summary["revision"] != receipt["revision"]:
+                    return False
+            return True
 
         def project(message: str, should_refresh: bool) -> None:
             if worker is not None:
@@ -245,7 +279,7 @@ class ChatRequestsMixin:
                 return
             if should_refresh:
                 self._show_admitted_web_turn(receipt)
-            if message and target_is_visible():
+            if message and target_turn_is_current():
                 self.SetStatusText(message)
 
         def run() -> None:
@@ -284,6 +318,7 @@ class ChatRequestsMixin:
                                 raise
                             bindings.app.time.sleep(0.05)
                     outcome = str((reconciled or {}).get("outcome") or "rejected")
+                    reason = str((reconciled or {}).get("reason") or "")
                     if outcome == "saved":
                         should_refresh = True
                         message = "已从 ChatGPT 网页读取并回填完整回答。"
@@ -292,6 +327,8 @@ class ChatRequestsMixin:
                         message = "该轮回答已回填且与网页记录一致，未重复写入。"
                     elif outcome == "conflict":
                         message = "ChatGPT 网页回答或会话与原记录不一致，已保留原回答。"
+                    elif reason in {"stale_or_missing_chat", "turn_not_found", "turn_identity_mismatch"}:
+                        message = ""
                     else:
                         message = "未能确认网页回答归属或聊天已变更，未写入原轮次。"
                 elif status == "needs_manual_action":

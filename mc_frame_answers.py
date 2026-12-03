@@ -61,6 +61,8 @@ class AnswersMixin:
         return str(turn.get("answer_md") or detail or plain or "")
 
     def _selected_chatgpt_web_readback_target(self, idx: int) -> tuple[str, int] | None:
+        if getattr(self, "_chat_navigation_answer_rows_deferred", False):
+            return None
         if not (0 <= idx < len(self.answer_meta)):
             return None
         turn_idx = self.answer_meta[idx][1]
@@ -82,21 +84,21 @@ class AnswersMixin:
         if 0 <= idx < len(self.answer_meta) and self.answer_meta[idx][0] == "partial_answer":
             return
         menu = wx.Menu()
-        extract_id = wx.NewIdRef()
-        menu.Append(int(extract_id), "提取文件")
-        self.Bind(wx.EVT_MENU, lambda _evt: self._extract_files_from_selected_answer(), id=int(extract_id))
+        extract_item = menu.Append(wx.ID_ANY, "提取文件")
+        menu.Bind(wx.EVT_MENU, lambda _evt: self._extract_files_from_selected_answer(), extract_item)
         read_target = self._selected_chatgpt_web_readback_target(idx)
         if read_target is not None:
             chat_id, turn_idx = read_target
-            read_web_id = wx.NewIdRef()
-            menu.Append(int(read_web_id), "从 ChatGPT 网页读取回答")
-            self.Bind(
+            read_web_item = menu.Append(wx.ID_ANY, "从 ChatGPT 网页读取回答")
+            menu.Bind(
                 wx.EVT_MENU,
                 lambda _evt, cid=chat_id, tidx=turn_idx: self._read_chatgpt_web_answer_for_turn(cid, tidx),
-                id=int(read_web_id),
+                read_web_item,
             )
-        self.PopupMenu(menu)
-        menu.Destroy()
+        try:
+            self.PopupMenu(menu)
+        finally:
+            menu.Destroy()
 
     def _build_question_detail_html(self, question: str) -> str:
         q_html = markdown.markdown(remove_emojis(question), extensions=["extra", "fenced_code", "tables", "sane_lists"])
