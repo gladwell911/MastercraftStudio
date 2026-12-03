@@ -10,9 +10,10 @@ def test_remote_model_list_returns_visible_combo_order(frame):
 
     assert status == 200
     assert body["accepted"] is True
-    assert body["models"] == [
-        {"id": model_id, "label": main.model_display_name(model_id)}
-        for model_id in main.VISIBLE_MODEL_IDS
+    assert "chatgpt_web/main" in main.VISIBLE_MODEL_IDS
+    assert [(row["id"], row["label"]) for row in body["models"]] == [
+        (model_id, main.model_display_name(model_id))
+        for model_id in main.VISIBLE_MODEL_IDS if model_id != "chatgpt_web/main"
     ]
 
 

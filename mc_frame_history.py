@@ -251,7 +251,7 @@ class ChatHistoryMixin:
         for field in (*AGY_CHAT_FIELDS, *NATIVE_CHAT_FIELDS, *NATIVE_USAGE_FIELDS, *CODEX_QUOTA_FIELDS, "codex_thread_id", "codex_account_id",
                       "codex_terminal_thread", "codex_terminal_host_id", *CODEX_STORAGE_FIELDS,
                       "kimi_session_id", "kimi_account_id", "kimi_verified_account_id",
-                      "kimi_information_generation", "chat_tool_settings", "codex_service_tier"):
+                      "kimi_information_generation", "chat_tool_settings", "web_chat_owner", "codex_service_tier"):
             if field in state:
                 slim[field] = copy.deepcopy(state[field])
         return slim
@@ -740,7 +740,7 @@ class ChatHistoryMixin:
                 merged = copy.deepcopy(summary)
                 merged.update(current)
                 for field in ("revision", *AGY_CHAT_FIELDS, *NATIVE_CHAT_FIELDS, *NATIVE_USAGE_FIELDS, *CODEX_QUOTA_FIELDS, "kimi_session_id",
-                              "chat_tool_settings", "codex_service_tier"):
+                              "chat_tool_settings", "web_chat_owner", "codex_service_tier"):
                     if field in summary:
                         merged[field] = copy.deepcopy(summary[field])
                     elif summary.get("model") == AGY_MODEL_ID and field in AGY_CLEAR_BINDING_FIELDS:
@@ -1784,7 +1784,7 @@ class ChatHistoryMixin:
             ),
         }
         archived["turns"] = turns_snapshot
-        for field in ("kimi_interaction_errors", "kimi_interaction_error", "chat_tool_settings"):
+        for field in ("kimi_interaction_errors", "kimi_interaction_error", "chat_tool_settings", "web_chat_owner"):
             if field in self._current_chat_state:
                 archived[field] = copy.deepcopy(self._current_chat_state[field])
         for field in (*AGY_CHAT_FIELDS, *NATIVE_CHAT_FIELDS, *NATIVE_USAGE_FIELDS, *CODEX_QUOTA_FIELDS, "codex_account_id", "codex_context_generation",

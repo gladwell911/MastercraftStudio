@@ -467,6 +467,8 @@ def model_display_name(model_id: str) -> str:
     """Convert model ID to display name."""
     if not model_id:
         return ""
+    if model_id == "chatgpt_web/main":
+        return "ChatGPT 网页版"
     if model_id == "codex/gpt-5.4-medium":
         return "codex gpt5.4 medium"
     if model_id == "codex/gpt-5.3-codex-spark-high":
@@ -488,6 +490,8 @@ def model_id_from_display_name(display_name: str) -> str:
     """Convert display name to model ID."""
     if not display_name:
         return ""
+    if display_name == "ChatGPT 网页版":
+        return "chatgpt_web/main"
     if display_name == "codex":
         return "codex/main"
     if display_name == "codex gpt5.4 medium":
@@ -737,6 +741,8 @@ class ChatFrame(
         self._codex_background_flush_dirty = False
         self._pending_codex_ui_events: list[tuple] = []
         self._codex_ui_event_lock = threading.Lock()
+        self._desktop_web_workers = set()
+        self._desktop_web_preparations = {}
         self._close_admission_lock = threading.Lock()
         self._accepted_background_callbacks = 0
         self._agy_terminal_writes = 0
@@ -1527,6 +1533,9 @@ class ChatFrame(
         close_tasks.extend((self.notes_sync.close, self._close_agy_clients, self._stop_remote_servers,
                             self._global_ctrl_hook.stop, self._realtime_call.shutdown,
                             self._stop_openclaw_sync))
+        for gate in getattr(self, "_desktop_web_preparations", {}).values():
+            gate.set()
+        close_tasks.extend(worker.close for worker in getattr(self, "_desktop_web_workers", ()))
         service = getattr(self, "file_service", None)
         if service is not None:
             close_tasks.append(service.stop)

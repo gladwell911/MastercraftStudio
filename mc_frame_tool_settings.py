@@ -6,6 +6,8 @@ import threading
 
 import wx
 
+import web_chat_worker
+
 import mc_frame_bindings as bindings
 from agy_acp import AGY_MODEL_ID
 from codex_client import (
@@ -19,7 +21,7 @@ from kimi_server_client import KimiServerClient, is_kimi_model, kimi_model_to_se
 from mc_frame_settings import VISIBLE_MODEL_IDS
 
 
-TOOLS = (("codex", "Codex"), ("agy", "AGY"), ("kimi", "Kimi Code"), ("other", "其他"))
+TOOLS = (("codex", "Codex"), ("agy", "AGY"), ("kimi", "Kimi Code"), ("chatgpt_web", "ChatGPT 网页版"), ("other", "其他"))
 EFFORT_NAMES = {"none": "无", "minimal": "最低", "low": "低", "medium": "中",
                 "high": "高", "xhigh": "极高", "max": "最高", "ultra": "超高"}
 MODE_NAMES = {"default": "默认协作模式", "plan": "计划模式"}
@@ -28,6 +30,7 @@ KIMI_PERMISSIONS = (("auto", "自动审批"), ("manual", "逐次询问"), ("yolo
 KIMI_EFFORT_NAMES = {**EFFORT_NAMES, "off": "关闭", "on": "开启"}
 UNAVAILABLE = "此工具不支持"
 TOOL_SETTING_FIELDS = {
+    "chatgpt_web": ("model", "effort"),
     "codex": ("model", "effort", "speed", "mode"),
     "agy": ("model", "effort", "mode"),
     "kimi": ("model", "effort", "mode", "permission"),
@@ -45,6 +48,8 @@ def tool_settings_fallback_notice(tool, selected, effective):
 
 
 def tool_for_route(model):
+    if model == "chatgpt_web/main":
+        return "chatgpt_web"
     if is_codex_model(model):
         return "codex"
     if model == AGY_MODEL_ID:
@@ -77,7 +82,7 @@ def effective_tool_settings(tool, options, selected):
     capabilities = options.get("model_options", {}).get(model, {})
     efforts = capabilities.get("efforts", ())
     speeds = capabilities.get("speeds")
-    if speeds is None and tool in TOOL_SETTING_FIELDS:
+    if speeds is None and tool in {"codex", "agy", "kimi"}:
         speeds = [("standard", "标准")]
     settings = {
         "tool": tool, "model": model,
@@ -144,6 +149,8 @@ class ChatToolSettingsMixin:
         self._refresh_tool_setting_choices()
 
     def _tool_settings_options(self, tool, *, chat=None):
+        if tool == "chatgpt_web":
+            return web_chat_worker.catalog()
         if tool == "codex":
             if self._codex_settings_catalog:
                 return self._codex_settings_catalog
@@ -318,7 +325,7 @@ class ChatToolSettingsMixin:
         model_options = options.get("model_options", {}).get(model, {})
         self._set_tool_choices(self.reasoning_combo, model_options.get("efforts", ()), effective["effort"])
         speeds = model_options.get("speeds")
-        if speeds is None and tool in TOOL_SETTING_FIELDS:
+        if speeds is None and tool in {"codex", "agy", "kimi"}:
             speeds = [("standard", "标准")]
         self._set_tool_choices(self.codex_speed_combo, speeds or (), effective["speed"])
         self._tool_mode = effective["mode"]
@@ -393,7 +400,9 @@ class ChatToolSettingsMixin:
             if not self._kimi_settings_catalog:
                 self._restored_tool_settings = dict(selected)
             self._request_kimi_settings_catalog()
-        if ((tool == "codex" and self._codex_settings_catalog)
+        if tool == "chatgpt_web" and web_chat_worker.enabled():
+            self._restore_tool_setting_choices(selected)
+        elif ((tool == "codex" and self._codex_settings_catalog)
                 or (tool == "kimi" and self._kimi_settings_catalog)):
             if allow_fallback:
                 self._refresh_tool_setting_choices(selected, notify_fallback=True)
@@ -414,7 +423,7 @@ class ChatToolSettingsMixin:
             self._sync_tool_settings_from_chat(chat, route)
         else:
             self._tool_route = {"codex": DEFAULT_CODEX_MODEL, "agy": AGY_MODEL_ID,
-                                "kimi": "kimi/main", "other": "claudecode/default"}[tool]
+                                "kimi": "kimi/main", "chatgpt_web": "chatgpt_web/main", "other": "claudecode/default"}[tool]
             self._codex_settings_explicit = False
             defaults = self._tool_defaults(tool)
             self._restored_tool_settings = defaults if not self._tool_settings_options(tool).get("models") else {}
@@ -426,6 +435,8 @@ class ChatToolSettingsMixin:
             if tool == "codex" and defaults.get("model"):
                 self._codex_settings_explicit = True
         self._on_model_changed(None)
+        if tool == "chatgpt_web":
+            self.SetStatusText(web_chat_worker.status())
         if tool == "codex":
             self._request_codex_settings_catalog()
         elif tool == "agy":
@@ -434,9 +445,21 @@ class ChatToolSettingsMixin:
             self._request_kimi_settings_catalog()
 
     def _on_tool_model_changed(self, event):
+        settings = self._pending_tool_settings()
+        restore_web_effort = settings["tool"] == "chatgpt_web" and "model" in self._unavailable_tool_settings
+        if restore_web_effort:
+            chat = self._visible_codex_speed_chat()
+            previous, _ = self._chat_tool_settings_selection(chat, "chatgpt_web", self._tool_route)
+            settings["effort"] = previous.get("effort")
         self._unavailable_tool_settings.difference_update(("model", "effort", "speed"))
         self._on_tool_setting_changed(event)
-        self._refresh_tool_setting_choices(self._pending_tool_settings())
+        if restore_web_effort:
+            self._restore_tool_setting_choices(settings)
+            if "effort" in self._unavailable_tool_settings:
+                self.SetStatusText("原网页推理强度不再可用，请重新选择。")
+                return
+        else:
+            self._refresh_tool_setting_choices(settings)
         self._on_model_changed(event)
         self._record_desktop_tool_preferences(self._pending_tool_settings(), self._visible_codex_speed_chat(),
                                               changed=("model", "effort", "speed"))

@@ -776,6 +776,8 @@ class AnswersMixin:
         model = str((turn or {}).get("model") or "")
         if answer_md == REQUESTING_TEXT:
             return answer_md, REQUESTING_TEXT
+        if model == "chatgpt_web/main" and turn.get("request_status") == "unknown":
+            return "", "网页处理结果待确认。重开聊天不会自动重发。"
         if not answer_md.strip():
             status = str((turn or {}).get("request_status") or "").strip()
             if status == "failed":

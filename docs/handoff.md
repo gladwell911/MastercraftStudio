@@ -2,11 +2,19 @@
 
 更新日期 2026-12-03。源码工作树为 `D:/code/sj/mc`，`main` 跟踪 `origin/main`。日常 MC 运行自 `D:/code/cx/mc/mc.exe`。
 
-## 网页版文字请求受理
+## 桌面网页版工具与本机验证
 
-2026-12-03 的 MC 源码支持在已有 `chatgpt_web/main` 聊天中持久受理网页文字请求。发送端须给出聊天、代次、设备、发送 ID、正文、网页模型和推理档位。MC 在同一事务保存 queued 轮次和稳定回执，同键异内容返回冲突。普通保存、关闭及发布均校验归属。该入口用于后续 Worker 集成；目前用户侧工具选择、网页执行和 RC 客户端仍待开发。源码没有重新打包或部署。
+MC 源码提供“ChatGPT 网页版”工具。默认选择该工具后会显示服务未就绪，保留问题草稿。真实 chatgpt.com 自动问答、该站点的模型和推理强度、RC 手机端完整问答、附件及冻结包均待实现或验证。日常安装包未更新。
 
-以 `080bb71` 为代码基线，从项目根执行 `.venv/Scripts/python.exe -m pytest -q -p no:faulthandler tests/test_chatgpt_web_admission.py tests/test_story4_review_regressions_unit.py`，预期 54 项通过。另有 14 个相邻失败节点在隔离基线也可复现。回执只表示 MC 接收成功，后续验证需涵盖实际 Worker 崩溃、响应不确定时的只读核对，以及手机断线后继续原聊。详细范围见[实施验证记录](../_bmad-output/plan-web-admission-review-fixes.md)和[后续工作](../_bmad-output/deferred-work.md)。
+开发者可在 Windows 安装 Chrome 后，在项目根的新 PowerShell 中设置 $env:MC_LOCAL_WEB_CHAT_TEST = "1"，再运行 .venv/Scripts/python.exe main.py。在工具组合框选择“ChatGPT 网页版”，选择“本机测试”模型和强度，新建聊天并提交文字。每轮在独立的临时 Chrome Profile 加载仓库内的测试页，页面回显文字、实际选择项及本地传入的上轮问题。回答进入 MC 原列表和详情，切换聊天可从历史查看。此模式仅供源码验证。
+
+当前回归命令如下。在 MC 根目录串行运行 wx 用例。主仓独立验证耗时 51.82 秒，四个文件加远程目录用例最终 109 项通过，2 项因缺少独立 Codex 运行环境跳过。扩大测试中曾有 22 项失败，22 个节点均在修复前基线复现，远程目录断言随后修正并通过。其余 21 项仍待独立处理。
+
+```powershell
+.venv/Scripts/python.exe -m pytest -q -rs -p no:faulthandler tests/test_local_web_chat_ui_automation.py tests/test_chatgpt_web_admission.py tests/test_worker_launcher.py tests/test_chat_tool_settings_ui_automation.py tests/test_main_remote_routes.py::test_remote_model_list_returns_visible_combo_order
+```
+
+原远程受理路径仍提供持久回执，桌面夹具保持独立归属。下一步要为目标服务确定可用的适配方式，在真实账号上分别验证模型设置、连续两轮提问及断线恢复，再联调手机。源代码和审查依据见[桌面计划与十项修复清单](../_bmad-output/plan-web-desktop-vertical.md)、[修复验证](../_bmad-output/plan-web-desktop-review-remediation.md)和[延期记录](../_bmad-output/deferred-work.md)。
 
 ## 2026-12-01 AGY 首发、终答、方舟标题与跨端附件
 

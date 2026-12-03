@@ -31,7 +31,7 @@ def test_chat_tools_have_keyboard_order_and_accessible_names(frame, wait_for_wx,
         wait_for_wx(lambda: wx.Window.FindFocus() and wx.Window.FindFocus().GetName() == name,
                     f"focus on {name}")
 
-    assert frame.tool_combo.GetItems() == ["Codex", "AGY", "Kimi Code", "其他"]
+    assert frame.tool_combo.GetItems() == ["Codex", "AGY", "Kimi Code", "ChatGPT 网页版", "其他"]
 
 
 def choose(combo, label):

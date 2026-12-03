@@ -950,7 +950,11 @@ class RemoteRoutesMixin:
             for offset in range(start, end, 64):
                 stop = min(offset + 64, end)
                 total, page = self.chat_store.load_turns_page(owner, before_turn_index=stop, limit=stop - offset)
-                if total != summary["turn_count"] or len(page) != stop - offset:
+                if total != summary["turn_count"]:
+                    if not getattr(self, "_closing", False):
+                        self._call_later_if_alive(50, self._show_admitted_web_turn, receipt)
+                    return
+                if len(page) != stop - offset:
                     return
                 committed.extend(page)
             if index - start >= len(committed) or any(committed[index - start].get(key) != receipt[key]
@@ -1318,6 +1322,8 @@ class RemoteRoutesMixin:
             model = bindings.app.normalize_model_id((payload or {}).get("model") or self._resolve_current_model() or DEFAULT_MODEL_ID)
             self.selected_model = model
             self._current_chat_state["model"] = model
+            if model == "chatgpt_web/main":
+                self._current_chat_state["web_chat_owner"] = "rc"
             if agy_fields:
                 self._current_chat_state.update(agy_fields)
             self._write_active_codex_session_state_to_chat(self._current_chat_state)
@@ -1387,7 +1393,7 @@ class RemoteRoutesMixin:
             "models": [
                 {"id": model_id, "label": bindings.app.model_display_name(model_id),
                  **({"agy_workspace": self._agy_workspace_descriptor()} if model_id == AGY_MODEL_ID else {})}
-                for model_id in VISIBLE_MODEL_IDS
+                for model_id in VISIBLE_MODEL_IDS if model_id != CHATGPT_WEB_MODEL_ID
             ],
         }
 
@@ -1950,7 +1956,7 @@ class RemoteRoutesMixin:
             return None, (404, {"accepted": False, "message": "找不到此聊天"})
         route = self._model_for_chat_selection(chat) or STARTUP_DEFAULT_MODEL_ID
         tool = tool_for_route(route)
-        if tool not in TOOL_SETTING_FIELDS or payload.get("tool", tool) != tool:
+        if tool not in {"codex", "agy", "kimi"} or payload.get("tool", tool) != tool:
             return None, (400, {"accepted": False, "message": "当前聊天不支持所请求的工具"})
         if self._clear_pending_for(owner):
             return None, (409, {"accepted": False, "message": "正在清空此聊天的上下文，请稍后重试"})

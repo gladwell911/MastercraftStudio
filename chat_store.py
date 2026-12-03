@@ -171,7 +171,7 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
                               pending_chat: dict | None = None, pending_turns: list | None = None,
                               expected_revision: int | None = None,
                               allow_new_owner: bool = False,
-                              play_resend_sound: bool = True) -> dict[str, Any]:
+                              play_resend_sound: bool = True, desktop_shortcut: bool = False) -> dict[str, Any]:
         """Atomically snapshot the first eligible payload, reset the chat and publish clear."""
         if not self.v2_writes_enabled:
             raise RuntimeError("V2_READ_ONLY_RECOVERY")
@@ -253,6 +253,13 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
                 snapshot = self._canonical_clear_snapshot(source, source_turn_id, source_message_id)
             op_id = str(operation_id or f"clear-{uuid.uuid4().hex}").strip()
             initial_state = "clear_acknowledged" if snapshot is not None else "completed_no_message"
+            if snapshot and source.get("model") == CHATGPT_WEB_MODEL_ID and source.get("question_origin") in ("mc", "rc"):
+                conn.execute("INSERT OR IGNORE INTO meta(key,value) VALUES(?,?)",
+                             (f"web-chat-owner:{owner}", source["question_origin"]))
+                if source["question_origin"] == "mc":
+                    initial_state = "completed_clear_only"
+            if desktop_shortcut and snapshot and chat["model"] == CHATGPT_WEB_MODEL_ID:
+                initial_state = "completed_clear_only"
             conn.execute("UPDATE v2_chat_state SET revision=?,execution_sequence=0 WHERE chat_id=?", (revision, owner))
             conn.execute("INSERT INTO read_generations(chat_id,generation) VALUES(?,?) ON CONFLICT(chat_id) DO UPDATE SET generation=excluded.generation", (owner, uuid.uuid4().hex))
             metadata = self._json_dict(chat["metadata_json"])
@@ -712,6 +719,9 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
         chat_id = str(chat.get("id") or "").strip()
         if not chat_id or conn.execute("SELECT 1 FROM meta WHERE key=?", (f"deleted-chat:{chat_id}",)).fetchone():
             return
+        if chat.get("model") == CHATGPT_WEB_MODEL_ID and chat.get("web_chat_owner") in ("mc", "rc"):
+            conn.execute("INSERT OR IGNORE INTO meta(key,value) VALUES(?,?)",
+                         (f"web-chat-owner:{chat_id}", chat["web_chat_owner"]))
         if chat.get("native_identity") or any(chat.get(field) for field in
                                               ("agy_session_id", "kimi_session_id", "codex_thread_id")):
             chat = self._retain_committed_native_title(conn, chat_id, chat)
@@ -1419,8 +1429,20 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
                          (json.dumps(owner, ensure_ascii=False), chat_id))
             return True
 
+    def _desktop_web_previous_session(self, conn, chat_id, revision, index):
+        if index == 0:
+            return None
+        prior = conn.execute("SELECT payload_json FROM turns WHERE chat_id=? AND turn_index=?",
+                             (chat_id, index - 1)).fetchone()
+        last = self._json_dict(prior[0]) if prior else {}
+        session = last.get("web_session")
+        if (last.get("request_status") != "done" or not isinstance(session, dict)
+                or session.get("owner") != chat_id or session.get("revision") != revision or not session.get("id")):
+            raise WebRequestConflict("上轮网页会话尚未确认或无法恢复。请新建聊天。")
+        return session
+
     def admit_chatgpt_web_request(self, *, chat_id: str, revision: int, device_id: str,
-                                  client_send_id: str, text: str, settings: dict) -> dict:
+                                  client_send_id: str, text: str, settings: dict, desktop: bool = False) -> dict:
         """Return the original receipt or persist one queued turn for this sender and generation."""
         if (not all(isinstance(value, str) and value.strip()
                     for value in (chat_id, device_id, client_send_id, text))
@@ -1434,8 +1456,22 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
         ).encode("ascii")).hexdigest()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            if self._turn_owner_conn(conn, chat_id, {"model": CHATGPT_WEB_MODEL_ID}, revision) is None:
+            owner = self._turn_owner_conn(conn, chat_id, {"model": CHATGPT_WEB_MODEL_ID}, revision)
+            if owner is None:
                 raise WebRequestConflict("目标网页聊天已清空、移除或更换模型。")
+            origin = "mc" if desktop else "rc"
+            origin_key = f"web-chat-owner:{chat_id}"
+            assigned = conn.execute("SELECT value FROM meta WHERE key=?", (origin_key,)).fetchone()
+            if not assigned:
+                # Existing chats predate explicit ownership. Use an accepted turn when present.
+                assigned = conn.execute(
+                    "SELECT json_extract(payload_json,'$.question_origin') FROM turns WHERE chat_id=? "
+                    "AND json_extract(payload_json,'$.model')=? "
+                    "AND json_extract(payload_json,'$.question_origin') IN ('mc','rc') ORDER BY turn_index LIMIT 1",
+                    (chat_id, CHATGPT_WEB_MODEL_ID)).fetchone()
+            if assigned and assigned[0] != origin:
+                raise WebRequestConflict("此网页聊天属于另一发送来源，请新建聊天。")
+            conn.execute("INSERT OR IGNORE INTO meta(key,value) VALUES(?,?)", (origin_key, origin))
             row = conn.execute(
                 "SELECT fingerprint,turn_index,turn_id FROM chatgpt_web_requests "
                 "WHERE chat_id=? AND revision=? AND device_id=? AND client_send_id=?", key,
@@ -1450,6 +1486,8 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
                     "WHERE c.chat_id=? AND c.legacy_turn_index=? AND c.turn_id=?",
                     (chat_id, index, turn_id)).fetchone()
                 current = self._json_dict(target[0]) if target else {}
+                if current.get("question_origin") != ("mc" if desktop else "rc"):
+                    raise WebRequestConflict("发送回执不属于此来源。")
                 if (current.get("revision"), current.get("device_id"), current.get("client_send_id"),
                     current.get("model"), current.get("question"), current.get("tool_settings")) != (
                         revision, device_id, client_send_id, CHATGPT_WEB_MODEL_ID, text,
@@ -1467,9 +1505,10 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
                 now = self._clock.time()
                 self._write_turn_conn(conn, chat_id, index, {
                     "model": CHATGPT_WEB_MODEL_ID, "question": text, "answer_md": "",
-                    "tool_settings": dict(settings, tool="chatgpt_web"), "request_status": "queued",
+                    "tool_settings": dict(settings, tool="chatgpt_web"),
+                    "request_status": "unknown" if desktop else "queued",
                     "client_send_id": client_send_id, "device_id": device_id, "revision": revision,
-                    "created_at": now, "question_origin": "rc",
+                    "created_at": now, "question_origin": "mc" if desktop else "rc",
                 })
                 turn_id = conn.execute(
                     "SELECT turn_id FROM canonical_turns WHERE chat_id=? AND legacy_turn_index=?",
@@ -1481,8 +1520,48 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
                     (*key, fingerprint, index, turn_id),
                 )
                 conn.execute("UPDATE chats SET updated_at=MAX(updated_at,?) WHERE id=?", (now, chat_id))
+            session = self._desktop_web_previous_session(conn, chat_id, revision, index) if desktop else None
             return {"accepted": True, "chat_id": chat_id, "revision": revision, "device_id": device_id,
-                    "client_send_id": client_send_id, "turn_index": index, "turn_id": turn_id}
+                    "client_send_id": client_send_id, "turn_index": index, "turn_id": turn_id,
+                    **({"session": session} if desktop else {})}
+
+    def complete_desktop_web(self, receipt, result):
+        fields = ("chat_id", "revision", "device_id", "client_send_id", "turn_index", "turn_id")
+        if any(result.get(key) != receipt[key] for key in fields):
+            return False
+        answer = result.get("answer")
+        session = result.get("session")
+        if not isinstance(answer, str) or not answer.strip() or not isinstance(session, dict):
+            return False
+        owner = receipt["chat_id"]
+        index = receipt["turn_index"]
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not self._turn_owner_conn(conn, owner, {"model": CHATGPT_WEB_MODEL_ID}, receipt["revision"]):
+                return False
+            row = conn.execute(
+                "SELECT t.payload_json FROM chatgpt_web_requests r JOIN canonical_turns c ON "
+                "c.chat_id=r.chat_id AND c.turn_id=r.turn_id AND c.legacy_turn_index=r.turn_index "
+                "JOIN turns t ON t.chat_id=r.chat_id AND t.turn_index=r.turn_index "
+                "WHERE r.chat_id=? AND r.revision=? AND r.device_id=? AND r.client_send_id=? "
+                "AND r.turn_index=? AND r.turn_id=?", tuple(receipt[k] for k in fields)).fetchone()
+            turn = self._json_dict(row[0]) if row else {}
+            try:
+                prior = self._desktop_web_previous_session(conn, owner, receipt["revision"], index)
+            except WebRequestConflict:
+                return False
+            if (turn.get("request_status") != "unknown" or turn.get("question_origin") != "mc"
+                    or any(turn.get(k) != receipt[k] for k in ("revision", "device_id", "client_send_id"))
+                    or result.get("settings") != {k: turn["tool_settings"][k] for k in ("model", "effort")}
+                    or session.get("owner") != owner or session.get("revision") != receipt["revision"]
+                    or not session.get("id") or session.get("last") != turn["question"]
+                    or receipt.get("session") != prior or (prior and session["id"] != prior["id"])):
+                return False
+            turn.update(answer_md=answer, request_status="done", web_session=session, turn_id=receipt["turn_id"],
+                        confirmed_web_settings=result["settings"], answer_at=self._clock.time())
+            self._write_turn_conn(conn, owner, index, turn)
+            conn.execute("UPDATE chats SET updated_at=MAX(updated_at,?) WHERE id=?", (turn["answer_at"], owner))
+            return True
 
     def claim_native_tool_turn(self, chat_id, index, scope, revision, session_key, session_id, queued, pending):
         """Commit the exact FIFO entry before starting a native request."""
@@ -1644,6 +1723,17 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
             same = isinstance(turn, dict) and all(
                 turn.get(k) == old.get(k) for k in
                 ("model", "revision", "device_id", "client_send_id", "question", "tool_settings"))
+            if same and old.get("question_origin") == "mc":
+                # Desktop outcomes and continuation state belong to the guarded
+                # worker transaction, even when a UI snapshot writes other fields.
+                turn = dict(turn)
+                for key in ("request_status", "answer_md", "request_error", "question_origin",
+                            "turn_id", "web_session", "confirmed_web_settings", "answer_at"):
+                    if key in old:
+                        turn[key] = old[key]
+                    else:
+                        turn.pop(key, None)
+                incoming[offset] = turn
             if (not same or not self._same_canonical_turn(old, turn)
                     or (old.get("request_status") != "queued" and turn.get("request_status") == "queued")
                     or (old.get("request_status") in {"done", "failed", "cancelled"}

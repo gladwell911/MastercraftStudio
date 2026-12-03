@@ -80,6 +80,7 @@ NAVIGATION_QUIET_KEYS = {
 
 
 MODEL_IDS = [
+    "chatgpt_web/main",
     "codex/main",
     "codex/gpt-5.4-medium",
     "codex/gpt-5.3-codex-spark-high",

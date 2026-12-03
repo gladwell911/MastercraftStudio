@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-mc-fixture'; form-action 'none'; base-uri 'none'">
+<title>MC 本机网页聊天测试</title>
+<label>模型 <select id="model"><option>basic</option><option>thinking</option></select></label>
+<label>推理强度 <select id="effort"><option>low</option><option>high</option></select></label>
+<button id="apply">确认设置</button>
+<label>问题 <textarea id="question"></textarea></label>
+<button id="send">提问</button>
+<output id="completed"></output>
+<script nonce="mc-fixture">
+const request = JSON.parse(atob("__MC_REQUEST__"));
+const receipt = request.receipt;
+const previous = receipt.session;
+const field = id => document.getElementById(id);
+let settings;
+field("apply").onclick = () => {
+    settings = {model: field("model").value, effort: field("effort").value};
+};
+field("send").onclick = () => {
+    if (!settings || !settings.model || !settings.effort) return;
+    if (previous && (previous.owner !== receipt.chat_id || previous.revision !== receipt.revision)) return;
+    const question = field("question").value;
+    const session = {id: previous ? previous.id : crypto.randomUUID(), owner: receipt.chat_id,
+                     revision: receipt.revision, last: question};
+    const answer = "本机网页测试 [" + settings.model + "/" + settings.effort + "] " + question
+                 + (previous ? "；上轮：" + previous.last : "");
+    field("completed").textContent = JSON.stringify({...receipt, answer, settings, session});
+};
+</script>
+<!-- MC_DRIVER -->
+</html>
