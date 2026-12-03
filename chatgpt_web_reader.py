@@ -21,6 +21,7 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
 RECEIPT_IDENTITY_FIELDS = ("chat_id", "revision", "device_id", "client_send_id", "turn_index", "turn_id")
 SESSION_ID_RE = re.compile(r"(?:^|/)c/([A-Za-z0-9_-]+)(?:/|$)")
 AUTH_HOSTS = frozenset({"auth.openai.com", "auth0.openai.com"})
+ALLOWED_ORIGINS_ENV = "MC_CHATGPT_ALLOWED_ORIGINS"
 
 
 def _has_control_chars(value: str) -> bool:
@@ -112,6 +113,119 @@ def validate_allowed_origins(allowed_origins: list[str] | tuple[str, ...] | None
             raise ValueError("allowed_origins 包含非法端口。")
         validated.append((scheme, host, port))
     return validated
+
+
+def resolve_allowed_origins(
+    allowed_origins: list[str] | tuple[str, ...] | None = None,
+) -> list[tuple[str, str, int]]:
+    """Resolve explicit loopback origins, falling back to MC_CHATGPT_ALLOWED_ORIGINS when None."""
+    if allowed_origins is None:
+        raw_env = str(os.environ.get(ALLOWED_ORIGINS_ENV) or "").strip()
+        items = [part for part in re.split(r"[\s,]+", raw_env) if part] if raw_env else []
+        return validate_allowed_origins(items)
+    return validate_allowed_origins(allowed_origins)
+
+
+def _format_origin(scheme: str, host: str, port: int) -> str:
+    if (scheme == "https" and port == 443) or (scheme == "http" and port == 80):
+        return f"{scheme}://{host}"
+    return f"{scheme}://{host}:{port}"
+
+
+def _extract_origin_from_url(url: str) -> str:
+    try:
+        parsed = urlsplit(str(url or "").strip())
+    except ValueError:
+        return ""
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = _extract_valid_port(parsed, scheme)
+    if not scheme or not host or port is None:
+        return ""
+    return _format_origin(scheme, host, port)
+
+
+def probe_cdp_chatgpt_ready(
+    cdp_url: str | None = None,
+    allowed_origins: list[str] | tuple[str, ...] | None = None,
+    timeout: float = 0.25,
+) -> dict[str, Any]:
+    """Lightweight loopback CDP readiness probe for ChatGPT web desktop auto-submit."""
+    explicit = bool(cdp_url is not None and str(cdp_url).strip()) or bool(
+        (os.environ.get("MC_CHATGPT_CDP_URL") or "").strip()
+    )
+    raw_display = str(
+        cdp_url if cdp_url is not None else (os.environ.get("MC_CHATGPT_CDP_URL") or DEFAULT_CDP_URL)
+    ).strip()
+    try:
+        cdp_base, _host, _port = validate_cdp_url(cdp_url)
+        validated_origins = resolve_allowed_origins(allowed_origins)
+    except ValueError as exc:
+        return {
+            "ready": False,
+            "reason": "invalid_cdp_config",
+            "message": str(exc),
+            "cdp_url": raw_display,
+            "explicit": explicit,
+            "matched_pages": 0,
+            "has_auth_page": False,
+        }
+
+    probe_timeout = max(0.05, float(timeout or 0.25))
+    try:
+        targets = cdp_http_json(cdp_base, "/json/list", timeout=probe_timeout)
+    except (urllib.error.URLError, OSError, ValueError):
+        return {
+            "ready": False,
+            "reason": "cdp_unreachable",
+            "message": f"无法连接本机 Chrome 调试端口（{cdp_base}）。",
+            "cdp_url": cdp_base,
+            "explicit": explicit,
+            "matched_pages": 0,
+            "has_auth_page": False,
+        }
+
+    if not isinstance(targets, list):
+        return {
+            "ready": False,
+            "reason": "cdp_invalid_targets",
+            "message": "本机 Chrome 返回的页面列表格式无效。",
+            "cdp_url": cdp_base,
+            "explicit": explicit,
+            "matched_pages": 0,
+            "has_auth_page": False,
+        }
+
+    pages = [
+        item for item in targets
+        if isinstance(item, dict)
+        and item.get("type") == "page"
+        and isinstance(item.get("webSocketDebuggerUrl"), str)
+        and item["webSocketDebuggerUrl"].strip()
+    ]
+    matched_pages = sum(
+        1 for item in pages if is_allowed_page_url(str(item.get("url") or ""), validated_origins)
+    )
+    has_auth_page = any(is_auth_page_url(str(item.get("url") or "")) for item in pages)
+    if matched_pages > 0 or explicit:
+        return {
+            "ready": True,
+            "reason": "ready",
+            "message": "已连接本机受管 Chrome 调试端口。",
+            "cdp_url": cdp_base,
+            "explicit": explicit,
+            "matched_pages": matched_pages,
+            "has_auth_page": has_auth_page,
+        }
+    return {
+        "ready": False,
+        "reason": "no_chatgpt_page",
+        "message": "本机 Chrome 未检测到已打开的 ChatGPT 网页。",
+        "cdp_url": cdp_base,
+        "explicit": explicit,
+        "matched_pages": 0,
+        "has_auth_page": has_auth_page,
+    }
 
 
 def is_allowed_page_url(url: str, allowed_origins: list[tuple[str, str, int]] | None = None) -> bool:
@@ -750,6 +864,39 @@ _INSPECT_PAGE_JS = r"""
     ""
   );
 
+  const composerSelectors = [
+    "#prompt-textarea",
+    "div#prompt-textarea[contenteditable='true']",
+    "textarea#prompt-textarea",
+    "div.ProseMirror[contenteditable='true']",
+    "div[contenteditable='true'][data-testid*='prompt']",
+    "div[contenteditable='true'][role='textbox']",
+    "textarea[name='prompt-textarea']",
+    "textarea[data-testid*='prompt']",
+    "textarea[placeholder]"
+  ];
+  let composerEl = null;
+  let composerKind = "";
+  for (const sel of composerSelectors) {
+    const nodes = Array.from(document.querySelectorAll(sel));
+    for (const el of nodes) {
+      if (!isVisible(el)) continue;
+      if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
+        if (el.disabled || el.readOnly) continue;
+        composerEl = el;
+        composerKind = "textarea";
+        break;
+      }
+      const ce = String(el.getAttribute("contenteditable") || "").toLowerCase();
+      if ((el.isContentEditable || ce === "" || ce === "true" || ce === "plaintext-only") && ce !== "false" && el.getAttribute("aria-disabled") !== "true") {
+        composerEl = el;
+        composerKind = "contenteditable";
+        break;
+      }
+    }
+    if (composerEl) break;
+  }
+
   return JSON.stringify({
     url,
     title,
@@ -758,6 +905,8 @@ _INSPECT_PAGE_JS = r"""
     loginRequired,
     isStreaming: hasGlobalStreaming,
     hasStopButton,
+    hasComposer: Boolean(composerEl),
+    composerKind,
     conversationIdAttr: String(convAttr || "").trim(),
     messages
   });
@@ -927,7 +1076,7 @@ def read_chatgpt_web_answer(
 
     try:
         cdp_base, _host, cdp_port = validate_cdp_url(cdp_url)
-        validated_origins = validate_allowed_origins(allowed_origins)
+        validated_origins = resolve_allowed_origins(allowed_origins)
     except ValueError as exc:
         return {**base, "status": "error", "reason": "invalid_cdp_config", "message": str(exc)}
 
@@ -1270,6 +1419,1254 @@ def read_chatgpt_web_answer(
         time.sleep(min(interval, remaining))
         if time.monotonic() >= deadline:
             did_final_sample = True
+
+
+def _browser_cdp_ws_url(cdp_base: str, timeout: float = 3.0) -> str:
+    version = cdp_http_json(cdp_base, "/json/version", timeout=max(0.05, timeout))
+    if not isinstance(version, dict):
+        raise RuntimeError("本机 Chrome /json/version 返回格式无效。")
+    ws_url = str(version.get("webSocketDebuggerUrl") or "").strip()
+    if not ws_url:
+        raise RuntimeError("本机 Chrome 未提供浏览器级调试端点。")
+    return ws_url
+
+
+def _create_cdp_target(cdp_base: str, cdp_port: int, url: str, deadline: float) -> str:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("创建网页标签页已超时。")
+    browser_ws = _browser_cdp_ws_url(cdp_base, timeout=min(3.0, remaining))
+    browser = cdp_connect(browser_ws, cdp_port, timeout=min(5.0, max(0.2, deadline - time.monotonic())))
+    try:
+        res = ready_call(browser, "Target.createTarget", {"url": url}, deadline)
+        target_id = str((res or {}).get("targetId") or "").strip()
+        if not target_id:
+            raise RuntimeError("本机 Chrome 未返回新标签页 ID。")
+        return target_id
+    finally:
+        try:
+            browser.close()
+        except Exception:
+            pass
+
+
+def _close_cdp_target(cdp_base: str, cdp_port: int, target_id: str, timeout: float = 3.0) -> bool:
+    """Close ONLY a blank target created by this worker prior to dispatch."""
+    tid = str(target_id or "").strip()
+    if not tid:
+        return False
+    try:
+        browser_ws = _browser_cdp_ws_url(cdp_base, timeout=timeout)
+        browser = cdp_connect(browser_ws, cdp_port, timeout=timeout)
+        try:
+            browser.call("Target.closeTarget", {"targetId": tid}, timeout=timeout)
+            return True
+        finally:
+            try:
+                browser.close()
+            except Exception:
+                pass
+    except Exception:
+        return False
+
+
+def _find_target_by_id(cdp_base: str, target_id: str, timeout: float = 3.0) -> dict[str, Any] | None:
+    targets = cdp_http_json(cdp_base, "/json/list", timeout=max(0.05, timeout))
+    if not isinstance(targets, list):
+        return None
+    for item in targets:
+        if (
+            isinstance(item, dict)
+            and item.get("type") == "page"
+            and str(item.get("id") or "") == target_id
+            and isinstance(item.get("webSocketDebuggerUrl"), str)
+            and item["webSocketDebuggerUrl"].strip()
+        ):
+            return item
+    return None
+
+
+def _inspect_and_annotate(
+    target: dict[str, Any],
+    cdp_port: int,
+    deadline: float,
+    validated_origins: list[tuple[str, str, int]],
+) -> dict[str, Any] | None:
+    info = _inspect_target(target["webSocketDebuggerUrl"], cdp_port, deadline)
+    actual_url = str(info.get("url") or target.get("url") or "").strip()
+    if is_auth_page_url(actual_url):
+        info["loginRequired"] = True
+    elif not is_allowed_page_url(actual_url, validated_origins):
+        return None
+    info["targetId"] = str(target.get("id") or "")
+    info["wsUrl"] = str(target.get("webSocketDebuggerUrl") or "")
+    info["resolvedSessionId"] = extract_session_id(actual_url) or str(info.get("conversationIdAttr") or "").strip()
+    info["turns"] = pair_conversation_turns(info.get("messages") or [])
+    return info
+
+
+def _wait_for_target_inspection(
+    cdp_base: str,
+    cdp_port: int,
+    target_id: str,
+    validated_origins: list[tuple[str, str, int]],
+    deadline: float,
+    *,
+    expected_session_id: str | None = None,
+    poll_interval: float = 0.2,
+    composer_grace: float = 0.8,
+) -> dict[str, Any] | None:
+    """Wait until a target page finishes loading and stabilizes enough for prepare checks."""
+    complete_since: float | None = None
+    last_info: dict[str, Any] | None = None
+    while time.monotonic() < deadline:
+        remaining = deadline - time.monotonic()
+        try:
+            target = _find_target_by_id(cdp_base, target_id, timeout=min(2.0, remaining))
+        except (urllib.error.URLError, OSError, ValueError):
+            target = None
+        if target is None:
+            time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
+            continue
+        target_url = str(target.get("url") or "").strip()
+        if not target_url or target_url == "about:blank":
+            time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
+            continue
+        if is_auth_page_url(target_url):
+            return {
+                "url": target_url,
+                "title": str(target.get("title") or ""),
+                "readyState": "complete",
+                "cloudflareChallenge": False,
+                "loginRequired": True,
+                "isStreaming": False,
+                "hasComposer": False,
+                "composerKind": "",
+                "resolvedSessionId": "",
+                "turns": [],
+                "targetId": target_id,
+                "wsUrl": str(target.get("webSocketDebuggerUrl") or ""),
+            }
+        try:
+            info = _inspect_and_annotate(target, cdp_port, deadline, validated_origins)
+        except (CDPError, TimeoutError, OSError, RuntimeError, ValueError, websocket.WebSocketException):
+            info = None
+        if info is None:
+            time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
+            continue
+        last_info = info
+        if info.get("cloudflareChallenge") or info.get("loginRequired"):
+            return info
+        if info.get("readyState") == "complete":
+            now = time.monotonic()
+            if complete_since is None:
+                complete_since = now
+            sid_ok = (not expected_session_id) or (info.get("resolvedSessionId") == expected_session_id)
+            if sid_ok and (info.get("hasComposer") or info.get("isStreaming")):
+                return info
+            if now - complete_since >= composer_grace:
+                return info
+        time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
+    return last_info
+
+
+def _resolve_origin_for_new_target(
+    *,
+    base_url: str | None,
+    usable_pages: list[dict[str, Any]],
+    allowed_pages: list[dict[str, Any]],
+    validated_origins: list[tuple[str, str, int]],
+) -> str:
+    if base_url:
+        origin = _extract_origin_from_url(base_url)
+        if origin and is_allowed_page_url(origin + "/", validated_origins):
+            return origin
+    for item in usable_pages:
+        origin = _extract_origin_from_url(str(item.get("url") or ""))
+        if origin and is_allowed_page_url(origin + "/", validated_origins):
+            return origin
+    for item in allowed_pages:
+        origin = _extract_origin_from_url(str(item.get("url") or ""))
+        if origin and is_allowed_page_url(origin + "/", validated_origins):
+            return origin
+    if validated_origins:
+        scheme, host, port = validated_origins[0]
+        return _format_origin(scheme, host, port)
+    return "https://chatgpt.com"
+
+
+def _evaluate_prepared_info(
+    info: dict[str, Any] | None,
+    *,
+    expected_session_id: str | None,
+    created_target: bool,
+    cdp_base: str,
+    cdp_port: int,
+    target_id: str,
+) -> dict[str, Any]:
+    def _cleanup_if_created() -> None:
+        if created_target and target_id:
+            _close_cdp_target(cdp_base, cdp_port, target_id)
+
+    if info is None:
+        _cleanup_if_created()
+        return {
+            "status": "not_ready",
+            "reason": "page_inspect_failed",
+            "message": "未能读取 ChatGPT 网页状态，问题已保留，请确认页面已加载后重试。",
+        }
+    if info.get("cloudflareChallenge"):
+        _cleanup_if_created()
+        return {
+            "status": "needs_manual_action",
+            "reason": "cloudflare_challenge",
+            "message": "ChatGPT 网页处于 Cloudflare 安全验证，请在浏览器中人工完成后再发送，问题已保留。",
+            "page_url": str(info.get("url") or ""),
+            "page_title": str(info.get("title") or ""),
+        }
+    if info.get("loginRequired"):
+        _cleanup_if_created()
+        return {
+            "status": "needs_manual_action",
+            "reason": "login_required",
+            "message": "ChatGPT 网页尚未登录，请在浏览器中人工登录后再发送，问题已保留。",
+            "page_url": str(info.get("url") or ""),
+            "page_title": str(info.get("title") or ""),
+        }
+    resolved_sid = str(info.get("resolvedSessionId") or "")
+    if expected_session_id and resolved_sid != expected_session_id:
+        _cleanup_if_created()
+        return {
+            "status": "unverified",
+            "reason": "session_mismatch",
+            "message": "原 ChatGPT 网页会话不可用或会话 ID 不一致，问题已保留，请新建聊天或检查浏览器页面。",
+            "page_url": str(info.get("url") or ""),
+        }
+    if not expected_session_id and (resolved_sid or info.get("turns")):
+        _cleanup_if_created()
+        return {
+            "status": "not_ready",
+            "reason": "unexpected_existing_session",
+            "message": "新建 ChatGPT 对话页意外进入了已有会话，为避免污染旧对话已取消发送，问题已保留。",
+            "page_url": str(info.get("url") or ""),
+        }
+    if info.get("isStreaming"):
+        _cleanup_if_created()
+        return {
+            "status": "busy",
+            "reason": "page_busy",
+            "message": "目标 ChatGPT 网页正在生成回答，请等待生成完成后再发送，问题已保留。",
+            "page_url": str(info.get("url") or ""),
+        }
+    if not info.get("hasComposer"):
+        _cleanup_if_created()
+        return {
+            "status": "not_ready",
+            "reason": "composer_missing",
+            "message": "ChatGPT 网页未检测到可用的提问输入框，问题已保留，请确认页面就绪后重试。",
+            "page_url": str(info.get("url") or ""),
+        }
+    return {
+        "status": "prepared",
+        "reason": "ready",
+        "message": "ChatGPT 网页已就绪。",
+        "target_id": str(info.get("targetId") or target_id),
+        "ws_url": str(info.get("wsUrl") or ""),
+        "page_url": str(info.get("url") or ""),
+        "page_title": str(info.get("title") or ""),
+        "session_id": resolved_sid,
+        "prior_turn_count": len(info.get("turns") or []),
+        "created_target": bool(created_target),
+        "composer_kind": str(info.get("composerKind") or ""),
+    }
+
+
+def prepare_chatgpt_web_target(
+    *,
+    cdp_url: str | None = None,
+    expected_session_id: str | None = None,
+    expected_session_url: str | None = None,
+    allowed_origins: list[str] | tuple[str, ...] | None = None,
+    base_url: str | None = None,
+    timeout: float = 15.0,
+    poll_interval: float = 0.2,
+) -> dict[str, Any]:
+    """Phase 1 of live submit: locate/prepare a clean ChatGPT tab without mutating existing chats."""
+    try:
+        cdp_base, _host, cdp_port = validate_cdp_url(cdp_url)
+        validated_origins = resolve_allowed_origins(allowed_origins)
+    except ValueError as exc:
+        return {"status": "error", "reason": "invalid_cdp_config", "message": str(exc)}
+
+    exp_session = str(expected_session_id or "").strip() or None
+    exp_url = str(expected_session_url or "").strip() or None
+    if exp_url and (not is_allowed_page_url(exp_url, validated_origins) or (exp_session and extract_session_id(exp_url) != exp_session)):
+        exp_url = None
+
+    total_timeout = max(1.0, float(timeout or 15.0))
+    interval = max(0.05, min(1.0, float(poll_interval or 0.2)))
+    deadline = time.monotonic() + total_timeout
+
+    try:
+        targets = cdp_http_json(cdp_base, "/json/list", timeout=min(3.0, total_timeout))
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return {
+            "status": "error",
+            "reason": "cdp_unreachable",
+            "message": f"无法连接本机 Chrome 调试端口（{cdp_base}）：{exc}",
+        }
+    if not isinstance(targets, list):
+        return {"status": "error", "reason": "cdp_invalid_targets", "message": "本机 Chrome 返回的页面列表格式无效。"}
+
+    pages = [
+        item for item in targets
+        if isinstance(item, dict)
+        and item.get("type") == "page"
+        and isinstance(item.get("webSocketDebuggerUrl"), str)
+        and item["webSocketDebuggerUrl"].strip()
+    ]
+    allowed_pages = [item for item in pages if is_allowed_page_url(str(item.get("url") or ""), validated_origins)]
+    auth_pages = [item for item in pages if is_auth_page_url(str(item.get("url") or ""))]
+
+    # Case 1: Continuation on an existing /c/<session_id> conversation.
+    if exp_session:
+        matching_targets = [
+            item for item in allowed_pages
+            if extract_session_id(str(item.get("url") or "")) == exp_session
+        ]
+        if matching_targets:
+            target = matching_targets[0]
+            info = _wait_for_target_inspection(
+                cdp_base,
+                cdp_port,
+                str(target.get("id") or ""),
+                validated_origins,
+                deadline,
+                expected_session_id=exp_session,
+                poll_interval=interval,
+            )
+            return _evaluate_prepared_info(
+                info,
+                expected_session_id=exp_session,
+                created_target=False,
+                cdp_base=cdp_base,
+                cdp_port=cdp_port,
+                target_id=str(target.get("id") or ""),
+            )
+
+        # No open tab for exp_session: verify existing allowed tabs are not all blocked before opening one.
+        inspections = []
+        for target in allowed_pages:
+            if time.monotonic() >= deadline:
+                break
+            try:
+                inspected = _inspect_and_annotate(target, cdp_port, deadline, validated_origins)
+            except (CDPError, TimeoutError, OSError, RuntimeError, ValueError, websocket.WebSocketException):
+                continue
+            if inspected is not None:
+                inspections.append(inspected)
+        usable = [item for item in inspections if not item.get("cloudflareChallenge") and not item.get("loginRequired")]
+        if inspections and not usable:
+            cf_pages = [item for item in inspections if item.get("cloudflareChallenge")]
+            if cf_pages:
+                return _evaluate_prepared_info(
+                    cf_pages[0], expected_session_id=exp_session, created_target=False,
+                    cdp_base=cdp_base, cdp_port=cdp_port, target_id="",
+                )
+            return _evaluate_prepared_info(
+                inspections[0], expected_session_id=exp_session, created_target=False,
+                cdp_base=cdp_base, cdp_port=cdp_port, target_id="",
+            )
+        if not allowed_pages and auth_pages:
+            return {
+                "status": "needs_manual_action",
+                "reason": "login_required",
+                "message": "ChatGPT 网页尚未登录，请在浏览器中人工登录后再发送，问题已保留。",
+                "page_url": str(auth_pages[0].get("url") or ""),
+            }
+
+        origin = _resolve_origin_for_new_target(
+            base_url=base_url,
+            usable_pages=usable,
+            allowed_pages=allowed_pages,
+            validated_origins=validated_origins,
+        )
+        session_url = exp_url or f"{origin}/c/{exp_session}"
+        if not is_allowed_page_url(session_url, validated_origins):
+            return {
+                "status": "unverified",
+                "reason": "disallowed_page_url",
+                "message": "原会话地址不属于允许的 ChatGPT 网页域名。",
+            }
+        try:
+            new_target_id = _create_cdp_target(cdp_base, cdp_port, session_url, deadline)
+        except Exception as exc:
+            return {
+                "status": "error",
+                "reason": "create_target_failed",
+                "message": f"无法打开原 ChatGPT 会话标签页：{type(exc).__name__}",
+            }
+        info = _wait_for_target_inspection(
+            cdp_base,
+            cdp_port,
+            new_target_id,
+            validated_origins,
+            deadline,
+            expected_session_id=exp_session,
+            poll_interval=interval,
+        )
+        return _evaluate_prepared_info(
+            info,
+            expected_session_id=exp_session,
+            created_target=True,
+            cdp_base=cdp_base,
+            cdp_port=cdp_port,
+            target_id=new_target_id,
+        )
+
+    # Case 2: New independent chat (never contaminate existing conversation tabs).
+    inspections: list[dict[str, Any]] = []
+    for target in allowed_pages:
+        if time.monotonic() >= deadline:
+            break
+        try:
+            inspected = _wait_for_target_inspection(
+                cdp_base,
+                cdp_port,
+                str(target.get("id") or ""),
+                validated_origins,
+                min(deadline, time.monotonic() + 3.0),
+                expected_session_id=None,
+                poll_interval=interval,
+                composer_grace=0.5,
+            )
+        except (CDPError, TimeoutError, OSError, RuntimeError, ValueError, websocket.WebSocketException):
+            continue
+        if inspected is not None:
+            inspections.append(inspected)
+
+    usable = [item for item in inspections if not item.get("cloudflareChallenge") and not item.get("loginRequired")]
+    if inspections and not usable:
+        cf_pages = [item for item in inspections if item.get("cloudflareChallenge")]
+        if cf_pages:
+            return _evaluate_prepared_info(
+                cf_pages[0], expected_session_id=None, created_target=False,
+                cdp_base=cdp_base, cdp_port=cdp_port, target_id="",
+            )
+        return _evaluate_prepared_info(
+            inspections[0], expected_session_id=None, created_target=False,
+            cdp_base=cdp_base, cdp_port=cdp_port, target_id="",
+        )
+    if not allowed_pages and auth_pages:
+        return {
+            "status": "needs_manual_action",
+            "reason": "login_required",
+            "message": "ChatGPT 网页尚未登录，请在浏览器中人工登录后再发送，问题已保留。",
+            "page_url": str(auth_pages[0].get("url") or ""),
+        }
+
+    # Reuse an already-open clean blank home tab when available; report busy/missing composer if blank tab is unusable.
+    blank_pages = [item for item in usable if not item.get("resolvedSessionId") and not item.get("turns")]
+    if blank_pages:
+        ready_blank = [item for item in blank_pages if not item.get("isStreaming") and item.get("hasComposer")]
+        chosen = ready_blank[0] if ready_blank else blank_pages[0]
+        return _evaluate_prepared_info(
+            chosen,
+            expected_session_id=None,
+            created_target=False,
+            cdp_base=cdp_base,
+            cdp_port=cdp_port,
+            target_id=str(chosen.get("targetId") or ""),
+        )
+
+    # All existing tabs carry prior conversations (or none are open): open a fresh tab so existing tabs stay untouched.
+    origin = _resolve_origin_for_new_target(
+        base_url=base_url,
+        usable_pages=usable,
+        allowed_pages=allowed_pages,
+        validated_origins=validated_origins,
+    )
+    new_chat_url = f"{origin}/"
+    if not is_allowed_page_url(new_chat_url, validated_origins):
+        return {
+            "status": "unverified",
+            "reason": "disallowed_page_url",
+            "message": "新建对话地址不属于允许的 ChatGPT 网页域名。",
+        }
+    try:
+        new_target_id = _create_cdp_target(cdp_base, cdp_port, new_chat_url, deadline)
+    except Exception as exc:
+        return {
+            "status": "error",
+            "reason": "create_target_failed",
+            "message": f"无法新建 ChatGPT 网页标签页：{type(exc).__name__}",
+        }
+    info = _wait_for_target_inspection(
+        cdp_base,
+        cdp_port,
+        new_target_id,
+        validated_origins,
+        deadline,
+        expected_session_id=None,
+        poll_interval=interval,
+    )
+    return _evaluate_prepared_info(
+        info,
+        expected_session_id=None,
+        created_target=True,
+        cdp_base=cdp_base,
+        cdp_port=cdp_port,
+        target_id=new_target_id,
+    )
+
+
+def cancel_prepared_target(
+    prepared: dict[str, Any] | None,
+    *,
+    cdp_url: str | None = None,
+) -> bool:
+    """Safely close a newly-created blank tab when MC cancels before dispatch."""
+    if not isinstance(prepared, dict) or not prepared.get("created_target"):
+        return False
+    target_id = str(prepared.get("target_id") or "").strip()
+    if not target_id:
+        return False
+    try:
+        cdp_base, _host, cdp_port = validate_cdp_url(cdp_url)
+    except ValueError:
+        return False
+    return _close_cdp_target(cdp_base, cdp_port, target_id)
+
+
+_COMPOSER_HELPER_JS = r"""
+  function isVisible(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.hidden) return false;
+    if (el.tagName === "INPUT" && String(el.type || "").toLowerCase() === "hidden") return false;
+    const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    if (style && (style.display === "none" || style.visibility === "hidden" || style.opacity === "0")) {
+      return false;
+    }
+    const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    if (rect && rect.width === 0 && rect.height === 0) return false;
+    return true;
+  }
+
+  function findComposer() {
+    const selectors = [
+      "#prompt-textarea",
+      "div#prompt-textarea[contenteditable='true']",
+      "textarea#prompt-textarea",
+      "div.ProseMirror[contenteditable='true']",
+      "div[contenteditable='true'][data-testid*='prompt']",
+      "div[contenteditable='true'][role='textbox']",
+      "textarea[name='prompt-textarea']",
+      "textarea[data-testid*='prompt']",
+      "textarea[placeholder]"
+    ];
+    for (const sel of selectors) {
+      const nodes = Array.from(document.querySelectorAll(sel));
+      for (const el of nodes) {
+        if (!isVisible(el)) continue;
+        if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
+          if (el.disabled || el.readOnly) continue;
+          return { el, kind: "textarea" };
+        }
+        const ce = String(el.getAttribute("contenteditable") || "").toLowerCase();
+        if ((el.isContentEditable || ce === "" || ce === "true" || ce === "plaintext-only") && ce !== "false" && el.getAttribute("aria-disabled") !== "true") {
+          return { el, kind: "contenteditable" };
+        }
+      }
+    }
+    return null;
+  }
+
+  function findSendButton() {
+    const selectors = [
+      "button[data-testid='send-button']",
+      "button[data-testid='composer-send-button']",
+      "button[aria-label*='Send' i]",
+      "button[aria-label*='发送']",
+      "form button[type='submit']"
+    ];
+    let disabledCandidate = null;
+    for (const sel of selectors) {
+      const nodes = Array.from(document.querySelectorAll(sel));
+      for (const btn of nodes) {
+        if (!isVisible(btn)) continue;
+        const testId = String(btn.getAttribute("data-testid") || "").toLowerCase();
+        const label = String(btn.getAttribute("aria-label") || "").toLowerCase();
+        if (
+          testId.includes("stop") ||
+          testId.includes("attach") ||
+          testId.includes("voice") ||
+          testId.includes("speech") ||
+          label.includes("stop") ||
+          label.includes("停止") ||
+          label.includes("语音") ||
+          label.includes("附件")
+        ) {
+          continue;
+        }
+        const disabled = Boolean(btn.disabled || btn.getAttribute("aria-disabled") === "true");
+        if (!disabled) {
+          return { btn, enabled: true };
+        }
+        if (!disabledCandidate) {
+          disabledCandidate = btn;
+        }
+      }
+    }
+    if (disabledCandidate) {
+      return { btn: disabledCandidate, enabled: false };
+    }
+    return null;
+  }
+"""
+
+
+def _build_fill_composer_js(question: str) -> str:
+    encoded_q = json.dumps(question, ensure_ascii=False)
+    return (
+        "(() => {"
+        + _COMPOSER_HELPER_JS
+        + f"""
+  const text = {encoded_q};
+  const found = findComposer();
+  if (!found) {{
+    return JSON.stringify({{ ok: false, reason: "composer_missing" }});
+  }}
+  const {{ el, kind }} = found;
+  el.focus();
+  if (kind === "textarea") {{
+    const proto = el.tagName === "TEXTAREA" ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+    const descriptor = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
+    if (descriptor && typeof descriptor.set === "function") {{
+      descriptor.set.call(el, text);
+    }} else {{
+      el.value = text;
+    }}
+    try {{
+      el.dispatchEvent(new InputEvent("input", {{ bubbles: true, composed: true, inputType: "insertText", data: text }}));
+    }} catch (_err) {{
+      el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+    }}
+    el.dispatchEvent(new Event("change", {{ bubbles: true }}));
+  }} else {{
+    while (el.firstChild) {{
+      el.removeChild(el.firstChild);
+    }}
+    const lines = text.split(/\\r\\n|\\r|\\n/);
+    for (const line of lines) {{
+      const p = document.createElement("p");
+      if (line.length === 0) {{
+        p.appendChild(document.createElement("br"));
+      }} else {{
+        p.appendChild(document.createTextNode(line));
+      }}
+      el.appendChild(p);
+    }}
+    try {{
+      const sel = window.getSelection();
+      if (sel) {{
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        range.collapse(false);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }}
+    }} catch (_err) {{}}
+    try {{
+      el.dispatchEvent(new InputEvent("beforeinput", {{ bubbles: true, composed: true, inputType: "insertText", data: text }}));
+    }} catch (_err) {{}}
+    try {{
+      el.dispatchEvent(new InputEvent("input", {{ bubbles: true, composed: true, inputType: "insertText", data: text }}));
+    }} catch (_err) {{
+      el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+    }}
+    el.dispatchEvent(new Event("change", {{ bubbles: true }}));
+  }}
+  const sendInfo = findSendButton();
+  return JSON.stringify({{
+    ok: true,
+    kind,
+    hasSendButton: Boolean(sendInfo),
+    sendEnabled: Boolean(sendInfo && sendInfo.enabled)
+  }});
+}})()
+"""
+    )
+
+
+_CLEAR_AND_FOCUS_COMPOSER_JS = (
+    "(() => {"
+    + _COMPOSER_HELPER_JS
+    + """
+  const found = findComposer();
+  if (!found) return JSON.stringify({ ok: false, reason: "composer_missing" });
+  const { el, kind } = found;
+  el.focus();
+  if (kind === "textarea") {
+    const proto = el.tagName === "TEXTAREA" ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+    const descriptor = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
+    if (descriptor && typeof descriptor.set === "function") descriptor.set.call(el, "");
+    else el.value = "";
+  } else {
+    while (el.firstChild) el.removeChild(el.firstChild);
+    try {
+      const sel = window.getSelection();
+      if (sel) {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        range.collapse(false);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    } catch (_err) {}
+  }
+  return JSON.stringify({ ok: true, kind });
+})()
+"""
+)
+
+
+_CLICK_SEND_BUTTON_JS = (
+    "(() => {"
+    + _COMPOSER_HELPER_JS
+    + """
+  const sendInfo = findSendButton();
+  if (sendInfo && sendInfo.enabled && sendInfo.btn) {
+    sendInfo.btn.click();
+    return JSON.stringify({ ok: true, method: "button" });
+  }
+  const found = findComposer();
+  if (!found) {
+    return JSON.stringify({ ok: false, reason: "composer_missing" });
+  }
+  found.el.focus();
+  return JSON.stringify({
+    ok: false,
+    reason: sendInfo ? "send_button_disabled" : "send_button_missing",
+    kind: found.kind
+  });
+})()
+"""
+)
+
+
+def _eval_json_on_page(page: CDP, expression: str, deadline: float) -> dict[str, Any]:
+    eval_deadline = min(deadline, time.monotonic() + 8.0)
+    response = ready_call(
+        page,
+        "Runtime.evaluate",
+        {"expression": expression, "returnByValue": True},
+        eval_deadline,
+    )
+    exception = response.get("exceptionDetails")
+    if exception:
+        raise RuntimeError(f"页面交互脚本执行失败: {exception.get('text') or 'unknown'}")
+    raw = response.get("result", {}).get("value")
+    if not isinstance(raw, str):
+        raise RuntimeError("页面交互脚本未返回有效结果。")
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise RuntimeError("页面交互结果格式异常。")
+    return data
+
+
+def _cdp_insert_multiline_text(page: CDP, question: str, deadline: float) -> None:
+    """Fallback text entry via native CDP Input.insertText (no clipboard)."""
+    lines = question.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    for idx, line in enumerate(lines):
+        if line:
+            ready_call(page, "Input.insertText", {"text": line}, deadline)
+        if idx + 1 < len(lines):
+            # Shift+Enter inserts a newline without submitting the composer.
+            ready_call(
+                page,
+                "Input.dispatchKeyEvent",
+                {
+                    "type": "rawKeyDown",
+                    "modifiers": 8,
+                    "key": "Enter",
+                    "code": "Enter",
+                    "windowsVirtualKeyCode": 13,
+                    "nativeVirtualKeyCode": 13,
+                },
+                deadline,
+            )
+            ready_call(
+                page,
+                "Input.dispatchKeyEvent",
+                {
+                    "type": "keyUp",
+                    "modifiers": 8,
+                    "key": "Enter",
+                    "code": "Enter",
+                    "windowsVirtualKeyCode": 13,
+                    "nativeVirtualKeyCode": 13,
+                },
+                deadline,
+            )
+
+
+def _cdp_press_enter(page: CDP, deadline: float) -> None:
+    for event_type in ("rawKeyDown", "char", "keyUp"):
+        params: dict[str, Any] = {
+            "type": event_type,
+            "key": "Enter",
+            "code": "Enter",
+            "windowsVirtualKeyCode": 13,
+            "nativeVirtualKeyCode": 13,
+        }
+        if event_type == "char":
+            params["text"] = "\r"
+            params["unmodifiedText"] = "\r"
+        ready_call(page, "Input.dispatchKeyEvent", params, deadline)
+
+
+def send_and_read_chatgpt_web_turn(
+    *,
+    prepared: dict[str, Any],
+    receipt: dict[str, Any] | None,
+    question: str,
+    cdp_url: str | None = None,
+    expected_session_id: str | None = None,
+    allowed_origins: list[str] | tuple[str, ...] | None = None,
+    timeout: float = 180.0,
+    poll_interval: float = 0.4,
+    stability_checks: int = 2,
+) -> dict[str, Any]:
+    """Phase 2 of live submit: fill & click once (never resend), wait for completion, return Markdown."""
+    base = _response_base(receipt)
+    clean_question = str(question or "")
+    if not clean_question.strip():
+        return {**base, "status": "unverified", "reason": "empty_question", "message": "目标提问为空，无法提交到网页。"}
+    if not isinstance(prepared, dict) or prepared.get("status") != "prepared":
+        return {**base, "status": "error", "reason": "invalid_prepared_target", "message": "缺少已就绪的 ChatGPT 网页目标。"}
+
+    try:
+        cdp_base, _host, cdp_port = validate_cdp_url(cdp_url)
+        validated_origins = resolve_allowed_origins(allowed_origins)
+    except ValueError as exc:
+        return {**base, "status": "error", "reason": "invalid_cdp_config", "message": str(exc)}
+
+    target_id = str(prepared.get("target_id") or "").strip()
+    if not target_id:
+        return {**base, "status": "error", "reason": "missing_target_id", "message": "缺少目标标签页 ID。"}
+
+    prior_turn_count = max(0, int(prepared.get("prior_turn_count") or 0))
+    exp_session = str(expected_session_id or prepared.get("session_id") or "").strip() or None
+    total_timeout = max(0.5, float(timeout or 180.0))
+    interval = max(0.05, min(2.0, float(poll_interval or 0.4)))
+    required_stable = max(1, int(stability_checks or 2))
+    deadline = time.monotonic() + total_timeout
+
+    # Locate the prepared tab and perform a final pre-dispatch sanity check.
+    try:
+        target = _find_target_by_id(cdp_base, target_id, timeout=min(3.0, total_timeout))
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return {
+            **base,
+            "status": "error",
+            "reason": "cdp_unreachable",
+            "message": f"无法连接本机 Chrome 调试端口（{cdp_base}）：{exc}",
+        }
+    if target is None:
+        return {
+            **base,
+            "status": "error",
+            "reason": "target_closed",
+            "message": "已准备的 ChatGPT 网页标签页已关闭，未能提交问题。",
+        }
+
+    try:
+        pre_info = _inspect_and_annotate(target, cdp_port, min(deadline, time.monotonic() + 8.0), validated_origins)
+    except (CDPError, TimeoutError, OSError, RuntimeError, ValueError, websocket.WebSocketException) as exc:
+        return {
+            **base,
+            "status": "error",
+            "reason": "precheck_failed",
+            "message": f"提交前检测 ChatGPT 网页失败：{type(exc).__name__}",
+        }
+
+    if pre_info is None:
+        return {**base, "status": "unverified", "reason": "disallowed_page_url", "message": "目标页面已离开允许的 ChatGPT 域名。"}
+    if pre_info.get("cloudflareChallenge"):
+        return {
+            **base,
+            "status": "needs_manual_action",
+            "reason": "cloudflare_challenge",
+            "message": "ChatGPT 网页出现 Cloudflare 安全验证，未提交问题，请在浏览器人工处理。",
+            "page_url": str(pre_info.get("url") or ""),
+        }
+    if pre_info.get("loginRequired"):
+        return {
+            **base,
+            "status": "needs_manual_action",
+            "reason": "login_required",
+            "message": "ChatGPT 网页需要重新登录，未提交问题，请在浏览器人工登录。",
+            "page_url": str(pre_info.get("url") or ""),
+        }
+    if exp_session and pre_info.get("resolvedSessionId") != exp_session:
+        return {
+            **base,
+            "status": "unverified",
+            "reason": "session_mismatch",
+            "message": "目标网页会话 ID 已变化，未提交问题。",
+            "page_url": str(pre_info.get("url") or ""),
+        }
+    if pre_info.get("isStreaming"):
+        return {
+            **base,
+            "status": "busy",
+            "reason": "page_busy",
+            "message": "目标 ChatGPT 网页正在生成回答，未提交问题。",
+            "page_url": str(pre_info.get("url") or ""),
+        }
+    if not pre_info.get("hasComposer"):
+        return {
+            **base,
+            "status": "not_ready",
+            "reason": "composer_missing",
+            "message": "ChatGPT 网页未检测到可用的提问输入框，未提交问题。",
+            "page_url": str(pre_info.get("url") or ""),
+        }
+
+    # Fill and dispatch ONCE (never auto-resend after dispatch).
+    dispatch_deadline = min(deadline, time.monotonic() + 10.0)
+    page = cdp_connect(target["webSocketDebuggerUrl"], cdp_port, timeout=min(5.0, max(0.2, dispatch_deadline - time.monotonic())))
+    try:
+        fill_res = _eval_json_on_page(page, _build_fill_composer_js(clean_question), dispatch_deadline)
+        if not fill_res.get("ok"):
+            return {
+                **base,
+                "status": "not_ready",
+                "reason": str(fill_res.get("reason") or "fill_failed"),
+                "message": "未能向 ChatGPT 网页输入框填入问题，原轮次保持待核对。",
+            }
+
+        # Give reactive frameworks a brief moment to enable the send button.
+        if fill_res.get("hasSendButton") and not fill_res.get("sendEnabled"):
+            time.sleep(0.08)
+            click_res = _eval_json_on_page(page, _CLICK_SEND_BUTTON_JS, dispatch_deadline)
+            if not click_res.get("ok") and click_res.get("reason") == "send_button_disabled" and fill_res.get("kind") == "contenteditable":
+                # Fallback for strict ProseMirror state sync via native CDP Input.insertText (no clipboard).
+                clear_res = _eval_json_on_page(page, _CLEAR_AND_FOCUS_COMPOSER_JS, dispatch_deadline)
+                if clear_res.get("ok"):
+                    _cdp_insert_multiline_text(page, clean_question, dispatch_deadline)
+                    time.sleep(0.1)
+                    click_res = _eval_json_on_page(page, _CLICK_SEND_BUTTON_JS, dispatch_deadline)
+        else:
+            click_res = _eval_json_on_page(page, _CLICK_SEND_BUTTON_JS, dispatch_deadline)
+
+        if not click_res.get("ok"):
+            if click_res.get("reason") == "composer_missing":
+                return {
+                    **base,
+                    "status": "not_ready",
+                    "reason": "composer_missing",
+                    "message": "提交时 ChatGPT 网页输入框已消失，原轮次保持待核对。",
+                }
+            # Enter-key fallback when no clickable send button is exposed.
+            _cdp_press_enter(page, dispatch_deadline)
+    except Exception as exc:
+        return {
+            **base,
+            "status": "pending_verification",
+            "reason": "dispatch_uncertain",
+            "message": f"向 ChatGPT 网页提交问题时结果未确认（{type(exc).__name__}），不会自动重发，原轮次保持待核对。",
+        }
+    finally:
+        try:
+            page.close()
+        except Exception:
+            pass
+
+    # Dispatched! Poll ONLY for the new turn (index >= prior_turn_count) and NEVER resend.
+    last_candidate: tuple[str, str] | None = None
+    stable_count = 0
+    saw_streaming = False
+    saw_incomplete = True
+    did_final_sample = False
+    last_reason = "user_message_not_observed"
+    last_message = "已向 ChatGPT 网页发出提问，但等待回答超时，不会自动重发，原轮次保持待核对，可稍后右键读取。"
+
+    while True:
+        now = time.monotonic()
+        sample_deadline = (
+            max(deadline, now + min(1.0, max(0.25, interval)))
+            if did_final_sample
+            else deadline
+        )
+        remaining_sample = sample_deadline - now
+        if remaining_sample <= 0:
+            return {
+                **base,
+                "status": "pending_verification",
+                "reason": last_reason,
+                "message": last_message,
+            }
+
+        try:
+            current_target = _find_target_by_id(cdp_base, target_id, timeout=min(3.0, max(0.05, remaining_sample)))
+        except (urllib.error.URLError, OSError, ValueError):
+            current_target = None
+
+        if current_target is None:
+            last_reason = "target_unreachable"
+            last_message = "与 ChatGPT 网页标签页的连接中断，不会自动重发，原轮次保持待核对，可稍后右键读取。"
+            if did_final_sample or time.monotonic() >= deadline:
+                return {**base, "status": "pending_verification", "reason": last_reason, "message": last_message}
+            time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
+            if time.monotonic() >= deadline:
+                did_final_sample = True
+            continue
+
+        try:
+            page_info = _inspect_and_annotate(current_target, cdp_port, sample_deadline, validated_origins)
+        except (CDPError, TimeoutError, OSError, RuntimeError, ValueError, websocket.WebSocketException):
+            page_info = None
+
+        if page_info is None:
+            actual_target_url = str(current_target.get("url") or "").strip()
+            if is_auth_page_url(actual_target_url):
+                return {
+                    **base,
+                    "status": "needs_manual_action",
+                    "reason": "login_required",
+                    "message": "ChatGPT 网页跳转至登录页，不会自动重发，原轮次保持待核对。",
+                    "page_url": actual_target_url,
+                }
+            if did_final_sample or time.monotonic() >= deadline:
+                return {**base, "status": "pending_verification", "reason": last_reason, "message": last_message}
+            time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
+            if time.monotonic() >= deadline:
+                did_final_sample = True
+            continue
+
+        if page_info.get("cloudflareChallenge"):
+            return {
+                **base,
+                "status": "needs_manual_action",
+                "reason": "cloudflare_challenge",
+                "message": "提交后页面出现 Cloudflare 安全验证，不会自动重发，原轮次保持待核对。",
+                "page_url": str(page_info.get("url") or ""),
+            }
+        if page_info.get("loginRequired"):
+            return {
+                **base,
+                "status": "needs_manual_action",
+                "reason": "login_required",
+                "message": "提交后页面需要重新登录，不会自动重发，原轮次保持待核对。",
+                "page_url": str(page_info.get("url") or ""),
+            }
+
+        turns = page_info.get("turns") or []
+        new_turns = turns[prior_turn_count:] if len(turns) > prior_turn_count else []
+        matches = match_question_turns(new_turns, clean_question)
+
+        if not matches:
+            last_candidate = None
+            stable_count = 0
+            last_reason = "user_message_not_observed"
+            last_message = "已向 ChatGPT 网页提交问题，但尚未在页面确认新轮次，不会自动重发，原轮次保持待核对。"
+            if did_final_sample or time.monotonic() >= deadline:
+                return {
+                    **base,
+                    "status": "pending_verification",
+                    "reason": last_reason,
+                    "message": last_message,
+                    "page_url": str(page_info.get("url") or ""),
+                }
+            time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
+            if time.monotonic() >= deadline:
+                did_final_sample = True
+            continue
+
+        if len(matches) > 1:
+            return {
+                **base,
+                "status": "unverified",
+                "reason": "ambiguous_question",
+                "message": "网页新轮次中出现多条相同问题，存在歧义，原轮次保持待核对。",
+                "page_url": str(page_info.get("url") or ""),
+            }
+
+        session_id = str(page_info.get("resolvedSessionId") or "")
+        if not session_id:
+            last_candidate = None
+            stable_count = 0
+            last_reason = "missing_session_id"
+            last_message = "ChatGPT 网页尚未分配会话 ID，不会自动重发，原轮次保持待核对。"
+            if did_final_sample or time.monotonic() >= deadline:
+                return {
+                    **base,
+                    "status": "pending_verification",
+                    "reason": last_reason,
+                    "message": last_message,
+                    "page_url": str(page_info.get("url") or ""),
+                }
+            time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
+            if time.monotonic() >= deadline:
+                did_final_sample = True
+            continue
+
+        if exp_session and session_id != exp_session:
+            return {
+                **base,
+                "status": "unverified",
+                "reason": "session_mismatch",
+                "message": "网页会话 ID 与已绑定会话不一致，已拒绝回填，原轮次保持待核对。",
+                "page_url": str(page_info.get("url") or ""),
+            }
+
+        matched_turn = matches[0]
+        answer_md = str(matched_turn.get("answer_md") or "").strip()
+        is_streaming = bool(page_info.get("isStreaming") or matched_turn.get("streaming"))
+
+        if is_streaming or not matched_turn.get("has_assistant") or not answer_md:
+            last_candidate = None
+            stable_count = 0
+            if is_streaming:
+                saw_streaming = True
+                last_reason = "still_streaming"
+                last_message = "ChatGPT 网页仍在生成回答且已超出等待时间，不会自动重发，原轮次保持待核对，可稍后右键读取。"
+            else:
+                saw_incomplete = True
+                last_reason = "answer_incomplete"
+                last_message = "ChatGPT 网页尚未返回完整回答，不会自动重发，原轮次保持待核对，可稍后右键读取。"
+            if did_final_sample or time.monotonic() >= deadline:
+                return {
+                    **base,
+                    "status": "pending_verification",
+                    "reason": last_reason,
+                    "message": last_message,
+                    "page_url": str(page_info.get("url") or ""),
+                }
+            time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
+            if time.monotonic() >= deadline:
+                did_final_sample = True
+            continue
+
+        candidate_key = (session_id, answer_md)
+        if candidate_key == last_candidate:
+            stable_count += 1
+        else:
+            last_candidate = candidate_key
+            stable_count = 1
+
+        if stable_count >= required_stable:
+            session_payload = {
+                "id": session_id,
+                "owner": base.get("chat_id", ""),
+                "revision": base.get("revision"),
+                "last": clean_question,
+                "url": str(page_info.get("url") or ""),
+                "source": "chatgpt_web",
+            }
+            return {
+                **base,
+                "status": "ok",
+                "reason": "completed",
+                "message": "已向 ChatGPT 网页提交问题并读取完整回答。",
+                "answer": answer_md,
+                "session": session_payload,
+                "confirmed_web_settings": {
+                    "confirmed": False,
+                    "model": None,
+                    "effort": None,
+                    "reason": "web_settings_unverified",
+                },
+                "page_url": str(page_info.get("url") or ""),
+                "page_title": str(page_info.get("title") or ""),
+            }
+
+        if did_final_sample or time.monotonic() >= deadline:
+            reason = "still_streaming" if saw_streaming else ("answer_incomplete" if saw_incomplete else "answer_unstable")
+            return {
+                **base,
+                "status": "pending_verification",
+                "reason": reason,
+                "message": "未能确认 ChatGPT 网页回答已稳定完成，不会自动重发，原轮次保持待核对，可稍后右键读取。",
+                "page_url": str(page_info.get("url") or ""),
+            }
+        time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
+        if time.monotonic() >= deadline:
+            did_final_sample = True
+
+
+def main_submit() -> int:
+    """Two-phase worker protocol: prepare -> (send | cancel)."""
+    print("ready", flush=True)
+    line = sys.stdin.readline()
+    if not line:
+        return 2
+    prepared: dict[str, Any] | None = None
+    prep_cdp_url: str | None = None
+    prep_allowed_origins: list[str] | None = None
+    prep_expected_session: str | None = None
+    try:
+        req1 = json.loads(line)
+        if not isinstance(req1, dict) or req1.get("cmd") != "prepare":
+            raise ValueError("缺少有效的 prepare 请求。")
+        prep_cdp_url = req1.get("cdp_url")
+        prep_allowed_origins = req1.get("allowed_origins")
+        prep_expected_session = req1.get("expected_session_id")
+        prepared = prepare_chatgpt_web_target(
+            cdp_url=prep_cdp_url,
+            expected_session_id=prep_expected_session,
+            expected_session_url=req1.get("expected_session_url"),
+            allowed_origins=prep_allowed_origins,
+            base_url=req1.get("base_url"),
+            timeout=float(req1.get("timeout") or 15.0),
+            poll_interval=float(req1.get("poll_interval") or 0.2),
+        )
+    except Exception as exc:
+        prepared = {
+            "status": "error",
+            "reason": "worker_exception",
+            "message": f"准备 ChatGPT 网页提交时发生异常：{type(exc).__name__}",
+        }
+    print(json.dumps(prepared, ensure_ascii=True), flush=True)
+    if not isinstance(prepared, dict) or prepared.get("status") != "prepared":
+        return 0
+
+    # Wait for phase 2 command: send or cancel (EOF also cancels).
+    line2 = sys.stdin.readline()
+    if not line2:
+        cancel_prepared_target(prepared, cdp_url=prep_cdp_url)
+        return 0
+    try:
+        req2 = json.loads(line2)
+        if not isinstance(req2, dict):
+            raise ValueError("提交指令格式无效。")
+        cmd = str(req2.get("cmd") or "")
+        if cmd == "cancel":
+            closed = cancel_prepared_target(prepared, cdp_url=prep_cdp_url)
+            print(json.dumps({"status": "cancelled", "closed_target": closed}, ensure_ascii=True), flush=True)
+            return 0
+        if cmd != "send":
+            raise ValueError("未知的第二阶段指令。")
+        result = send_and_read_chatgpt_web_turn(
+            prepared=prepared,
+            receipt=req2.get("receipt"),
+            question=str(req2.get("question") or ""),
+            cdp_url=req2.get("cdp_url") if req2.get("cdp_url") is not None else prep_cdp_url,
+            expected_session_id=req2.get("expected_session_id") or prep_expected_session,
+            allowed_origins=req2.get("allowed_origins") if req2.get("allowed_origins") is not None else prep_allowed_origins,
+            timeout=float(req2.get("timeout") or 180.0),
+            poll_interval=float(req2.get("poll_interval") or 0.4),
+            stability_checks=int(req2.get("stability_checks") or 2),
+        )
+    except Exception as exc:
+        result = {
+            "status": "error",
+            "reason": "worker_exception",
+            "message": f"提交 ChatGPT 网页问题时发生异常：{type(exc).__name__}",
+        }
+    print(json.dumps(result, ensure_ascii=True), flush=True)
+    return 0
 
 
 def main() -> int:
