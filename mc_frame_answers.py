@@ -60,6 +60,23 @@ class AnswersMixin:
             return str(turn.get("question") or detail or plain or "")
         return str(turn.get("answer_md") or detail or plain or "")
 
+    def _selected_chatgpt_web_readback_target(self, idx: int) -> tuple[str, int] | None:
+        if not (0 <= idx < len(self.answer_meta)):
+            return None
+        turn_idx = self.answer_meta[idx][1]
+        if not isinstance(turn_idx, int) or turn_idx < 0:
+            return None
+        turns = self._get_view_turns()
+        if not (0 <= turn_idx < len(turns)) or not isinstance(turns[turn_idx], dict):
+            return None
+        turn = turns[turn_idx]
+        if turn.get("model") != "chatgpt_web/main" or turn.get("question_origin") != "mc":
+            return None
+        chat_id = self._visible_answer_owner_chat_id()
+        if not chat_id:
+            return None
+        return chat_id, turn_idx
+
     def _show_answer_menu(self) -> None:
         idx = self.answer_list.GetSelection()
         if 0 <= idx < len(self.answer_meta) and self.answer_meta[idx][0] == "partial_answer":
@@ -68,6 +85,16 @@ class AnswersMixin:
         extract_id = wx.NewIdRef()
         menu.Append(int(extract_id), "提取文件")
         self.Bind(wx.EVT_MENU, lambda _evt: self._extract_files_from_selected_answer(), id=int(extract_id))
+        read_target = self._selected_chatgpt_web_readback_target(idx)
+        if read_target is not None:
+            chat_id, turn_idx = read_target
+            read_web_id = wx.NewIdRef()
+            menu.Append(int(read_web_id), "从 ChatGPT 网页读取回答")
+            self.Bind(
+                wx.EVT_MENU,
+                lambda _evt, cid=chat_id, tidx=turn_idx: self._read_chatgpt_web_answer_for_turn(cid, tidx),
+                id=int(read_web_id),
+            )
         self.PopupMenu(menu)
         menu.Destroy()
 

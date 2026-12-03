@@ -743,6 +743,7 @@ class ChatFrame(
         self._codex_ui_event_lock = threading.Lock()
         self._desktop_web_workers = set()
         self._desktop_web_preparations = {}
+        self._desktop_web_reads = set()
         self._close_admission_lock = threading.Lock()
         self._accepted_background_callbacks = 0
         self._agy_terminal_writes = 0

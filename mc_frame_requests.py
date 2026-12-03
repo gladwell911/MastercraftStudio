@@ -175,6 +175,160 @@ class ChatRequestsMixin:
         self.SetStatusText("正在准备本机网页测试。")
         return True, ""
 
+    def _read_chatgpt_web_answer_for_turn(
+        self,
+        chat_id,
+        turn_index,
+        *,
+        cdp_url=None,
+        page_url=None,
+        timeout=60,
+        allowed_origins=None,
+        poll_interval=0.4,
+        stability_checks=2,
+    ):
+        owner = str(chat_id or "").strip()
+        try:
+            index = int(turn_index)
+        except (TypeError, ValueError):
+            return False, "无效的轮次索引。"
+
+        def target_is_visible() -> bool:
+            visible = self._visible_answer_owner_chat_id() if hasattr(self, "_visible_answer_owner_chat_id") else self._visible_clear_owner()
+            return bool(visible and visible == owner)
+
+        if not self._chat_store_enabled or not self.chat_store:
+            msg = "网页聊天存储不可用。"
+            if target_is_visible():
+                self.SetStatusText(msg)
+            return False, msg
+
+        store = self.chat_store
+        try:
+            receipt = store.load_desktop_web_receipt(owner, index)
+        except sqlite3.Error:
+            msg = "暂时无法读取该轮次的网页回执。"
+            if target_is_visible():
+                self.SetStatusText(msg)
+            return False, msg
+
+        if receipt is None:
+            msg = "未找到可从 ChatGPT 网页读取的本机提问轮次。"
+            if target_is_visible():
+                self.SetStatusText(msg)
+            return False, msg
+        if receipt.get("prior_session_unconfirmed"):
+            msg = "上轮网页会话尚未确认，无法核对当前轮次归属。"
+            if target_is_visible():
+                self.SetStatusText(msg)
+            return False, msg
+
+        reads = getattr(self, "_desktop_web_reads", None)
+        if reads is None:
+            reads = self._desktop_web_reads = set()
+        read_key = (receipt["chat_id"], receipt["revision"], receipt["turn_index"], receipt["client_send_id"])
+        if read_key in reads:
+            msg = "正在从 ChatGPT 网页读取该轮回答，请稍候。"
+            if target_is_visible():
+                self.SetStatusText(msg)
+            return False, msg
+
+        prior_session = receipt.get("session") if isinstance(receipt.get("session"), dict) else None
+        expected_session_id = str(prior_session.get("id") or "").strip() if prior_session else None
+        worker = None
+
+        def project(message: str, should_refresh: bool) -> None:
+            if worker is not None:
+                self._desktop_web_workers.discard(worker)
+            reads.discard(read_key)
+            if getattr(self, "_closing", False):
+                return
+            if should_refresh:
+                self._show_admitted_web_turn(receipt)
+            if message and target_is_visible():
+                self.SetStatusText(message)
+
+        def run() -> None:
+            message = "从 ChatGPT 网页读取回答失败，原轮次保持待核对。"
+            should_refresh = False
+            try:
+                if not worker.wait_ready():
+                    message = "无法启动 ChatGPT 网页读取进程，原轮次保持待核对。"
+                    return
+                request_payload = {
+                    "receipt": {
+                        k: receipt[k]
+                        for k in ("chat_id", "revision", "device_id", "client_send_id", "turn_index", "turn_id")
+                    },
+                    "question": receipt["question"],
+                    "cdp_url": cdp_url,
+                    "page_url": page_url,
+                    "expected_session_id": expected_session_id,
+                    "allowed_origins": list(allowed_origins) if allowed_origins else [],
+                    "timeout": timeout,
+                    "poll_interval": poll_interval,
+                    "stability_checks": stability_checks,
+                }
+                result = worker.read(request_payload)
+                status = str((result or {}).get("status") or "")
+                if status == "ok":
+                    reconciled = None
+                    for attempt in range(4):
+                        try:
+                            with store.busy_timeout(0.75):
+                                reconciled = store.reconcile_desktop_web_answer(receipt, result)
+                            break
+                        except sqlite3.OperationalError as exc:
+                            code = getattr(exc, "sqlite_errorcode", 0) & 255
+                            if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or attempt == 3:
+                                raise
+                            bindings.app.time.sleep(0.05)
+                    outcome = str((reconciled or {}).get("outcome") or "rejected")
+                    if outcome == "saved":
+                        should_refresh = True
+                        message = "已从 ChatGPT 网页读取并回填完整回答。"
+                    elif outcome == "already_saved":
+                        should_refresh = True
+                        message = "该轮回答已回填且与网页记录一致，未重复写入。"
+                    elif outcome == "conflict":
+                        message = "ChatGPT 网页回答或会话与原记录不一致，已保留原回答。"
+                    else:
+                        message = "未能确认网页回答归属或聊天已变更，未写入原轮次。"
+                elif status == "needs_manual_action":
+                    message = str(result.get("message") or "ChatGPT 网页需要人工完成登录或验证，原轮次保持待核对。")
+                elif status == "pending_verification":
+                    message = str(result.get("message") or "ChatGPT 网页回答尚未生成完成，原轮次保持待核对。")
+                elif status == "unverified":
+                    message = str(result.get("message") or "未能唯一匹配网页会话或问题，原轮次保持待核对。")
+                else:
+                    message = str((result or {}).get("message") or "从 ChatGPT 网页读取回答失败，原轮次保持待核对。")
+            except Exception:
+                message = "从 ChatGPT 网页读取回答失败，原轮次保持待核对。"
+            finally:
+                try:
+                    worker.close()
+                finally:
+                    self._call_after_if_alive(project, message, should_refresh)
+
+        try:
+            worker = web_chat_worker.DesktopWebReadWorker(timeout=timeout)
+            reads.add(read_key)
+            self._desktop_web_workers.add(worker)
+            bindings.app.threading.Thread(target=run, daemon=True, name="mc-desktop-web-read").start()
+        except (OSError, RuntimeError):
+            reads.discard(read_key)
+            if worker is not None:
+                self._desktop_web_workers.discard(worker)
+                worker.close()
+            msg = "无法启动 ChatGPT 网页读取进程，请重试。"
+            if target_is_visible():
+                self.SetStatusText(msg)
+            return False, msg
+
+        if target_is_visible():
+            self.SetStatusText("正在从 ChatGPT 网页读取回答…")
+        return True, ""
+
     def _mark_turn_request_pending(self, turn: dict, model: str, question: str) -> None:
         if "question_order" not in turn:
             turn["question_order"] = self._next_answer_message_order()

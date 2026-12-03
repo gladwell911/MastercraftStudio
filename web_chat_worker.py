@@ -93,6 +93,45 @@ class DesktopWebWorker:
                 self.process.shutdown((None, None))
 
 
+class DesktopWebReadWorker:
+    """Managed Windows Job-Object worker for read-only ChatGPT web answer readback."""
+
+    def __init__(self, *, timeout=60):
+        command = ([str(Path(sys.executable).with_name("mc_worker.exe"))] if getattr(sys, "frozen", False)
+                   else [sys.executable, str(ROOT / "worker_launcher.py")])
+        if not Path(command[-1]).is_file():
+            raise FileNotFoundError(command[-1])
+        self.process = start_windows_process([*command, "--read-chatgpt-web"], env=os.environ.copy(),
+                                             creationflags=subprocess.CREATE_NO_WINDOW)
+        self._close_lock = threading.Lock()
+        self._closed = False
+        grace_timeout = max(float(timeout or 60) + 15.0, 30.0)
+        self._timeout = threading.Timer(grace_timeout, self.close)
+        self._timeout.daemon = True
+        try:
+            self._timeout.start()
+        except (OSError, RuntimeError):
+            self.close()
+            raise
+
+    def wait_ready(self):
+        return self.process.stdout.readline() == "ready\n"
+
+    def read(self, request):
+        self.process.send(json.dumps(request, ensure_ascii=True) + "\n")
+        line = self.process.stdout.readline()
+        if not line:
+            raise EOFError("ChatGPT 网页读取进程已提前退出。")
+        return json.loads(line)
+
+    def close(self):
+        with self._close_lock:
+            if not self._closed:
+                self._timeout.cancel()
+                self._closed = True
+                self.process.shutdown((None, None))
+
+
 class PageOutput(HTMLParser):
     def __init__(self):
         super().__init__()

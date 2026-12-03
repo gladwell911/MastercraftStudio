@@ -15,6 +15,9 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--local-web-chat"]:
         import web_chat_worker
         raise SystemExit(web_chat_worker.main())
+    if sys.argv[1:] == ["--read-chatgpt-web"]:
+        import chatgpt_web_reader
+        raise SystemExit(chatgpt_web_reader.main())
     if sys.argv[1:2] == ["--browser-open"]:
         raise SystemExit(browser_open.main(sys.argv[2:]))
     if sys.argv[1:2] == ["--shared-terminal"]:

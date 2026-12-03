@@ -1563,6 +1563,177 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
             conn.execute("UPDATE chats SET updated_at=MAX(updated_at,?) WHERE id=?", (turn["answer_at"], owner))
             return True
 
+    @staticmethod
+    def _web_question_matches(expected: Any, observed: Any) -> bool:
+        expected_norm = str(expected or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        observed_norm = str(observed or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        if not expected_norm or not observed_norm:
+            return False
+        if expected_norm == observed_norm:
+            return True
+        return " ".join(expected_norm.split()) == " ".join(observed_norm.split())
+
+    def load_desktop_web_receipt(self, chat_id: str, turn_index: int) -> dict[str, Any] | None:
+        """Load the authoritative receipt for a desktop chatgpt_web turn from SQLite."""
+        owner = str(chat_id or "").strip()
+        if not owner or type(turn_index) is not int or turn_index < 0:
+            return None
+        with self._connect() as conn:
+            chat = conn.execute(
+                "SELECT c.model,COALESCE(s.revision,1) AS revision "
+                "FROM chats c LEFT JOIN v2_chat_state s ON s.chat_id=c.id "
+                "WHERE c.id=? AND NOT EXISTS (SELECT 1 FROM meta WHERE key=?)",
+                (owner, f"deleted-chat:{owner}"),
+            ).fetchone()
+            if chat is None or chat["model"] != CHATGPT_WEB_MODEL_ID:
+                return None
+            revision = int(chat["revision"])
+            row = conn.execute(
+                "SELECT r.device_id,r.client_send_id,r.turn_index,r.turn_id,t.payload_json "
+                "FROM chatgpt_web_requests r "
+                "JOIN canonical_turns c ON c.chat_id=r.chat_id AND c.turn_id=r.turn_id "
+                "AND c.legacy_turn_index=r.turn_index "
+                "JOIN turns t ON t.chat_id=r.chat_id AND t.turn_index=r.turn_index "
+                "WHERE r.chat_id=? AND r.revision=? AND r.turn_index=?",
+                (owner, revision, turn_index),
+            ).fetchone()
+            if row is None:
+                return None
+            turn = self._json_dict(row["payload_json"])
+            if (turn.get("model") != CHATGPT_WEB_MODEL_ID
+                    or turn.get("question_origin") != "mc"
+                    or turn.get("revision") != revision
+                    or turn.get("device_id") != row["device_id"]
+                    or turn.get("client_send_id") != row["client_send_id"]):
+                return None
+            prior_session = None
+            prior_unconfirmed = False
+            if turn_index > 0:
+                try:
+                    prior_session = self._desktop_web_previous_session(conn, owner, revision, turn_index)
+                except WebRequestConflict:
+                    prior_unconfirmed = True
+            current_session = turn.get("web_session") if isinstance(turn.get("web_session"), dict) else None
+            return {
+                "accepted": True,
+                "chat_id": owner,
+                "revision": revision,
+                "device_id": row["device_id"],
+                "client_send_id": row["client_send_id"],
+                "turn_index": turn_index,
+                "turn_id": row["turn_id"],
+                "question": str(turn.get("question") or ""),
+                "request_status": str(turn.get("request_status") or ""),
+                "session": prior_session,
+                "prior_session_unconfirmed": prior_unconfirmed,
+                "web_session": current_session,
+            }
+
+    def reconcile_desktop_web_answer(self, receipt: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+        """Reconcile a real ChatGPT web readback into the original turn once, or verify idempotency."""
+        fields = ("chat_id", "revision", "device_id", "client_send_id", "turn_index", "turn_id")
+        if (not isinstance(receipt, dict) or not isinstance(result, dict)
+                or any(key not in receipt or result.get(key) != receipt[key] for key in fields)):
+            return {"outcome": "rejected", "reason": "receipt_mismatch"}
+        answer = result.get("answer")
+        session = result.get("session")
+        if (not isinstance(answer, str) or not answer.strip()
+                or not isinstance(session, dict)
+                or not isinstance(session.get("id"), str) or not session["id"].strip()):
+            return {"outcome": "rejected", "reason": "invalid_result_payload"}
+        owner = receipt["chat_id"]
+        revision = receipt["revision"]
+        index = receipt["turn_index"]
+        session_id = session["id"].strip()
+        if session.get("owner") != owner or session.get("revision") != revision:
+            return {"outcome": "rejected", "reason": "session_owner_mismatch"}
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not self._turn_owner_conn(conn, owner, {"model": CHATGPT_WEB_MODEL_ID}, revision):
+                return {"outcome": "rejected", "reason": "stale_or_missing_chat"}
+            row = conn.execute(
+                "SELECT t.payload_json FROM chatgpt_web_requests r JOIN canonical_turns c ON "
+                "c.chat_id=r.chat_id AND c.turn_id=r.turn_id AND c.legacy_turn_index=r.turn_index "
+                "JOIN turns t ON t.chat_id=r.chat_id AND t.turn_index=r.turn_index "
+                "WHERE r.chat_id=? AND r.revision=? AND r.device_id=? AND r.client_send_id=? "
+                "AND r.turn_index=? AND r.turn_id=?", tuple(receipt[k] for k in fields),
+            ).fetchone()
+            if row is None:
+                return {"outcome": "rejected", "reason": "turn_not_found"}
+            turn = self._json_dict(row[0])
+            if (turn.get("model") != CHATGPT_WEB_MODEL_ID
+                    or turn.get("question_origin") != "mc"
+                    or any(turn.get(k) != receipt[k] for k in ("revision", "device_id", "client_send_id"))):
+                return {"outcome": "rejected", "reason": "turn_identity_mismatch"}
+            if not self._web_question_matches(turn.get("question"), session.get("last")):
+                return {"outcome": "rejected", "reason": "question_mismatch"}
+            try:
+                prior = self._desktop_web_previous_session(conn, owner, revision, index)
+            except WebRequestConflict:
+                return {"outcome": "rejected", "reason": "prior_session_unconfirmed"}
+            if receipt.get("session") is not None and receipt.get("session") != prior:
+                return {"outcome": "rejected", "reason": "prior_session_mismatch"}
+            if prior and session_id != str(prior.get("id") or "").strip():
+                return {"outcome": "rejected", "reason": "session_mismatch"}
+
+            status = str(turn.get("request_status") or "")
+            if status == "done":
+                existing_session = turn.get("web_session") if isinstance(turn.get("web_session"), dict) else {}
+                existing_sid = str(existing_session.get("id") or "").strip()
+                existing_answer = str(turn.get("answer_md") or "")
+                if existing_sid == session_id and existing_answer == answer:
+                    return {
+                        "outcome": "already_saved",
+                        "reason": "already_saved",
+                        "turn_index": index,
+                        "turn_id": receipt["turn_id"],
+                        "session_id": existing_sid,
+                    }
+                return {
+                    "outcome": "conflict",
+                    "reason": "session_mismatch" if existing_sid != session_id else "answer_mismatch",
+                    "turn_index": index,
+                    "turn_id": receipt["turn_id"],
+                    "session_id": existing_sid,
+                }
+            if status != "unknown":
+                return {"outcome": "rejected", "reason": f"invalid_status:{status}"}
+
+            normalized_session = dict(session)
+            normalized_session["id"] = session_id
+            normalized_session["owner"] = owner
+            normalized_session["revision"] = revision
+            normalized_session["last"] = str(turn.get("question") or "")
+            confirmed_settings = result.get("confirmed_web_settings")
+            if isinstance(confirmed_settings, dict):
+                confirmed_settings = dict(confirmed_settings)
+            else:
+                confirmed_settings = {
+                    "confirmed": False,
+                    "model": None,
+                    "effort": None,
+                    "reason": "web_settings_unverified",
+                }
+            answer_at = self._clock.time()
+            turn.update(
+                answer_md=answer,
+                request_status="done",
+                request_error="",
+                web_session=normalized_session,
+                turn_id=receipt["turn_id"],
+                confirmed_web_settings=confirmed_settings,
+                answer_at=answer_at,
+            )
+            self._write_turn_conn(conn, owner, index, turn)
+            conn.execute("UPDATE chats SET updated_at=MAX(updated_at,?) WHERE id=?", (answer_at, owner))
+            return {
+                "outcome": "saved",
+                "reason": "saved",
+                "turn_index": index,
+                "turn_id": receipt["turn_id"],
+                "session_id": session_id,
+            }
+
     def claim_native_tool_turn(self, chat_id, index, scope, revision, session_key, session_id, queued, pending):
         """Commit the exact FIFO entry before starting a native request."""
         with self._connect() as conn:
