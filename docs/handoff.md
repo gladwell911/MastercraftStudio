@@ -1,6 +1,12 @@
 # 当前交接
 
-更新日期 2026-12-01。源码工作树为 `D:/code/sj/mc`，`main` 跟踪 `origin/main`。日常 MC 运行自 `D:/code/cx/mc/mc.exe`。
+更新日期 2026-12-03。源码工作树为 `D:/code/sj/mc`，`main` 跟踪 `origin/main`。日常 MC 运行自 `D:/code/cx/mc/mc.exe`。
+
+## 网页版文字请求受理
+
+2026-12-03 的 MC 源码支持在已有 `chatgpt_web/main` 聊天中持久受理网页文字请求。发送端须给出聊天、代次、设备、发送 ID、正文、网页模型和推理档位。MC 在同一事务保存 queued 轮次和稳定回执，同键异内容返回冲突。普通保存、关闭及发布均校验归属。该入口用于后续 Worker 集成；目前用户侧工具选择、网页执行和 RC 客户端仍待开发。源码没有重新打包或部署。
+
+以 `080bb71` 为代码基线，从项目根执行 `.venv/Scripts/python.exe -m pytest -q -p no:faulthandler tests/test_chatgpt_web_admission.py tests/test_story4_review_regressions_unit.py`，预期 54 项通过。另有 14 个相邻失败节点在隔离基线也可复现。回执只表示 MC 接收成功，后续验证需涵盖实际 Worker 崩溃、响应不确定时的只读核对，以及手机断线后继续原聊。详细范围见[实施验证记录](../_bmad-output/plan-web-admission-review-fixes.md)和[后续工作](../_bmad-output/deferred-work.md)。
 
 ## 2026-12-01 AGY 首发、终答、方舟标题与跨端附件
 
