@@ -114,3 +114,23 @@ context:
 - **Residual risks**:
   - 真实 `chatgpt.com` 网页单条带唯一标记的端到端验收当前被 Cloudflare 验证与未登录阻塞，需用户在可见专用 Chrome 窗口完成验证与登录后实机复验。
   - 两条依赖系统前台窗口的 `press_alt_a` 既有回归需在已解锁交互式桌面会话中复跑确认。
+
+## Code Review
+
+### 2026-12-03
+
+**Code review complete.** 0 `decision-needed`, 11 `patch`, 0 `defer`, 0 rejected.（`quick` lens；范围 `147d9e3`..`6aeed1e`，9 files，+2400/-0；严重度分布：High 2 / Medium 8 / Low 1）
+
+- [ ] [Review][Patch] 高，多标签页混合 Cloudflare 挑战与登录页（或同时存在不匹配旧会话页与拦截页）时未立即返回 `needs_manual_action`，而是空等至超时或早退误报 `question_mismatch`。[chatgpt_web_reader.py:873-934]
+- [ ] [Review][Patch] 高，Cloudflare DOM 选择器未检查元素可见性或页面是否已有消息节点，正常已登录对话页若存在隐藏的 Turnstile `input`/`iframe` 会被误拦截阻断读取。[chatgpt_web_reader.py:194-217]
+- [ ] [Review][Patch] 中，重复读取第 0 轮时忽略当前轮次已保存的 `web_session.id`，无 `page_url` 的真实菜单入口在多标签页场景下无法锁定原会话并误报 `ambiguous_session`。[mc_frame_requests.py:236-237]
+- [ ] [Review][Patch] 中，后台读取回调 `project()` 写状态栏未校验当前可见轮次的 `revision` 与 `client_send_id`，清空聊天后旧代次迟到提示会污染新代次 UI 状态。[mc_frame_requests.py:240-250]
+- [ ] [Review][Patch] 中，wx 主线程读取回执未用 `store.busy_timeout(0)` 防写锁阻塞（默认 5 秒），且入口缺少 `_closing` 与 `_clear_pending_for(owner)` 门禁。[mc_frame_requests.py:178-214]
+- [ ] [Review][Patch] 中，第 2 轮及以后已 `done` 轮次重复读取会话不一致时因前置校验误返回 `rejected` 而非 `conflict`，且 `index > 0` 时未像 `complete_desktop_web` 一样严格校验 `receipt.get("session") == prior`。[chat_store.py:1674-1698]
+- [ ] [Review][Patch] 中，流式/稳定性等待在末次休眠后直接判超时跳过最终采样，且多候选标签页循环未检查 `deadline` 导致连接可超支 `timeout`。[chatgpt_web_reader.py:648, 840, 984-1002, 1037-1056]
+- [ ] [Review][Patch] 中，DOM→Markdown 转换在无 `<code>` 的 `<pre>`、列表内嵌代码块/包装嵌套列表、含括号或相对链接以及行内格式边界存在正文失真。[chatgpt_web_reader.py:294-375, 419-437]
+- [ ] [Review][Patch] 中，回答右键菜单事件持续绑定在 `ChatFrame` 上造成泄漏，且 `_selected_chatgpt_web_readback_target` 缺少 `_chat_navigation_answer_rows_deferred` 延迟导航保护。[mc_frame_answers.py:63-99]
+- [ ] [Review][Patch] 中，端到端测试 12 次调用全部显式传 `page_url`，未覆盖真实 UI 无参自动发现路径，且缺少 Worker 关闭回收、SQLite 写锁重试、内存归档切回刷新与表格提取验证。[tests/test_chatgpt_web_answer_readback.py:2047-2419]
+- [ ] [Review][Patch] 低，`is_allowed_page_url` 未捕获非法端口 `ValueError` 且与 `validate_allowed_origins` 将端口 `0` 静默归一化为端口 `80`。[chatgpt_web_reader.py:84, 102, 716, 766]
+
+Rejected: 无。
