@@ -219,6 +219,16 @@ class ChatStoreSchemaMixin:
                     state TEXT NOT NULL DEFAULT 'uploading',
                     PRIMARY KEY (pair_id, device_id, chat_id, send_id)
                 );
+                CREATE TABLE IF NOT EXISTS chatgpt_web_requests (
+                    chat_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    device_id TEXT NOT NULL,
+                    client_send_id TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    turn_index INTEGER NOT NULL,
+                    turn_id TEXT NOT NULL,
+                    PRIMARY KEY (chat_id, revision, device_id, client_send_id)
+                );
                 CREATE TABLE IF NOT EXISTS clear_operations (
                     operation_id TEXT PRIMARY KEY,
                     chat_id TEXT NOT NULL,

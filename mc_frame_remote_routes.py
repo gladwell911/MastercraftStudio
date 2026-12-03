@@ -19,7 +19,7 @@ from codex_client import (
 from execution_projection import project_execution_rows
 from kimi_server_client import is_kimi_model
 from native_history import allows_final_notification
-from chat_store import is_mc_owned_chat
+from chat_store import CHATGPT_WEB_MODEL_ID, WebRequestConflict, is_mc_owned_chat
 from mc_frame_presentation import _finite_timestamp, execution_answer_to_plain
 from mc_frame_settings import (
     DEFAULT_MODEL_ID,
@@ -923,12 +923,36 @@ class RemoteRoutesMixin:
     def _remote_api_message_ui(self, payload: dict) -> tuple[int, dict]:
         if "attachment_file_ids" in payload:
             return self._remote_chat_attachment_message_ui(payload)
+        if payload.get("model") == CHATGPT_WEB_MODEL_ID:
+            store = getattr(self, "chat_store", None)
+            if store is None or not self._chat_store_enabled:
+                return 503, {"accepted": False, "error": "网页聊天存储不可用。"}
+            owner = payload.get("chat_id")
+            if isinstance(owner, str) and self._clear_pending_for(owner):
+                return 409, {"accepted": False, "error": "clear_context_pending"}
+            try:
+                receipt = store.admit_chatgpt_web_request(
+                    chat_id=owner, revision=payload.get("revision"), device_id=payload.get("device_id"),
+                    client_send_id=payload.get("client_send_id"), text=payload.get("text"),
+                    settings=payload.get("tool_settings"),
+                )
+            except WebRequestConflict as exc:
+                return 409, {"accepted": False, "error": str(exc)}
+            except ValueError as exc:
+                return 400, {"accepted": False, "error": str(exc)}
+            except sqlite3.Error:
+                return 503, {"accepted": False, "error": "网页请求保存失败，请使用相同的发送 ID 重试。"}
+            return 200, receipt
         text = str(payload.get("text") or "").strip()
         if not text:
             return 400, {"accepted": False, "error": "empty_text"}
         requested_chat_id = str(payload.get("chat_id") or "").strip()
-        if requested_chat_id and self._chat_store_enabled and self.chat_store.get_meta(f"deleted-chat:{requested_chat_id}"):
-            return 404, {"accepted": False, "message": "该聊天已从历史移除，请新建聊天。"}
+        if requested_chat_id and self._chat_store_enabled:
+            deleted, stored_model = self.chat_store.remote_message_owner(requested_chat_id)
+            if deleted:
+                return 404, {"accepted": False, "message": "该聊天已从历史移除，请新建聊天。"}
+            if stored_model == CHATGPT_WEB_MODEL_ID:
+                return 409, {"accepted": False, "error": "请使用网页聊天模型向此聊天提交文字。"}
         previous_owner_id = str(self.active_chat_id or self.current_chat_id or "").strip()
         if self._clear_pending_for(requested_chat_id or previous_owner_id):
             return 409, {"accepted": False, "error": "clear_context_pending"}
@@ -946,6 +970,8 @@ class RemoteRoutesMixin:
             if is_new_chat and self._remote_terminal_history_chat(requested_chat_id):
                 return 404, {"accepted": False, "error": "chat_not_found"}
         preview_chat = self._current_chat_state if not requested_chat_id or requested_chat_id in current_ids else archived_target
+        if isinstance(preview_chat, dict) and preview_chat.get("model") == CHATGPT_WEB_MODEL_ID:
+            return 409, {"accepted": False, "error": "请指定目标网页聊天和网页模型。"}
         if bindings.app.threading.current_thread() is bindings.app.threading.main_thread():
             current_model = self._resolve_current_model()
         else:

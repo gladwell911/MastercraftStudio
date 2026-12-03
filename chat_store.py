@@ -25,11 +25,16 @@ from native_history import (
 
 
 CHAT_PAYLOAD_FIELDS = {"turns", "execution_steps"}
+CHATGPT_WEB_MODEL_ID = "chatgpt_web/main"
 MC_OWNED_HISTORY = "COALESCE(json_extract(c.metadata_json,'$.native_identity'),'') <> c.id"
 
 
 def is_mc_owned_chat(chat_id: str, chat: dict) -> bool:
     return bool(chat_id) and chat.get("native_identity") != chat_id
+
+
+class WebRequestConflict(ValueError):
+    """The request cannot be admitted for this owner or send ID."""
 
 
 CLEAR_OPERATION_STATES = frozenset({
@@ -269,6 +274,7 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
             })
             conn.execute("UPDATE chats SET updated_at=?,metadata_json=? WHERE id=?", (now, json.dumps(metadata, ensure_ascii=False), owner))
             conn.execute("DELETE FROM turns WHERE chat_id=?", (owner,))
+            conn.execute("DELETE FROM chatgpt_web_requests WHERE chat_id=?", (owner,))
             conn.execute("DELETE FROM execution_steps WHERE chat_id=?", (owner,))
             conn.execute("DELETE FROM execution_assemblers WHERE chat_id=?", (owner,))
             conn.execute("DELETE FROM execution_fragment_conflicts WHERE chat_id=?", (owner,))
@@ -1256,6 +1262,14 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
             ).fetchone()
             return self._summary_from_row(row) if row else None
 
+    def remote_message_owner(self, chat_id: str) -> tuple[bool, str | None]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT EXISTS(SELECT 1 FROM meta WHERE key=?), (SELECT model FROM chats WHERE id=?)",
+                (f"deleted-chat:{chat_id}", chat_id),
+            ).fetchone()
+            return bool(row[0]), row[1]
+
     def is_terminal_history_chat(self, chat_id: str) -> bool:
         with self._connect() as conn:
             return self._is_terminal_history_chat_conn(conn, chat_id)
@@ -1351,6 +1365,7 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
             conn.executemany("DELETE FROM chats WHERE id = ?", [(chat_id,) for chat_id in normalized_ids])
 
     def _commit_chat_delete_conn(self, conn: sqlite3.Connection, chat_id: str) -> None:
+        conn.execute("DELETE FROM chatgpt_web_requests WHERE chat_id=?", (chat_id,))
         conn.execute("INSERT OR IGNORE INTO meta(key,value) VALUES(?, '1')", (f"deleted-chat:{chat_id}",))
         record = conn.execute("SELECT metadata_json FROM chats WHERE id=?", (chat_id,)).fetchone()
         if record is None:
@@ -1392,6 +1407,60 @@ class ChatStore(ChatStoreSchemaMixin, ChatStoreNotificationsMixin, ChatStoreExec
             conn.execute("UPDATE chats SET metadata_json=? WHERE id=?",
                          (json.dumps(owner, ensure_ascii=False), chat_id))
             return True
+
+    def admit_chatgpt_web_request(self, *, chat_id: str, revision: int, device_id: str,
+                                  client_send_id: str, text: str, settings: dict) -> dict:
+        """Return the original receipt or persist one queued turn for this sender and generation."""
+        if (not all(isinstance(value, str) and value.strip()
+                    for value in (chat_id, device_id, client_send_id, text))
+                or type(revision) is not int or not 1 <= revision <= MAX_INT64
+                or not isinstance(settings, dict) or set(settings) != {"model", "effort"}
+                or not all(isinstance(value, str) and value.strip() for value in settings.values())):
+            raise ValueError("网页请求需要目标聊天、当前代次、发送设备、发送 ID、文字、模型和推理档位。")
+        key = (chat_id, revision, device_id, client_send_id)
+        fingerprint = hashlib.sha256(json.dumps(
+            [text, settings["model"], settings["effort"]], ensure_ascii=True, separators=(",", ":"),
+        ).encode("ascii")).hexdigest()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if self._turn_owner_conn(conn, chat_id, {"model": CHATGPT_WEB_MODEL_ID}, revision) is None:
+                raise WebRequestConflict("目标网页聊天已清空、移除或更换模型。")
+            row = conn.execute(
+                "SELECT fingerprint,turn_index,turn_id FROM chatgpt_web_requests "
+                "WHERE chat_id=? AND revision=? AND device_id=? AND client_send_id=?", key,
+            ).fetchone()
+            if row:
+                if row["fingerprint"] != fingerprint:
+                    raise WebRequestConflict("发送 ID 已用于不同的正文、模型或推理档位。")
+                index, turn_id = row["turn_index"], row["turn_id"]
+            else:
+                index = conn.execute(
+                    "SELECT COALESCE(MAX(turn_index),-1)+1 FROM turns WHERE chat_id=?", (chat_id,),
+                ).fetchone()[0]
+                # Clear retains canonical identities. Release the old slot before reusing its index.
+                conn.execute("UPDATE canonical_messages SET legacy_turn_index=NULL "
+                             "WHERE chat_id=? AND legacy_turn_index=?", (chat_id, index))
+                conn.execute("UPDATE canonical_turns SET legacy_turn_index=NULL "
+                             "WHERE chat_id=? AND legacy_turn_index=?", (chat_id, index))
+                now = self._clock.time()
+                self._write_turn_conn(conn, chat_id, index, {
+                    "model": CHATGPT_WEB_MODEL_ID, "question": text, "answer_md": "",
+                    "tool_settings": dict(settings, tool="chatgpt_web"), "request_status": "queued",
+                    "client_send_id": client_send_id, "device_id": device_id, "revision": revision,
+                    "created_at": now, "question_origin": "rc",
+                })
+                turn_id = conn.execute(
+                    "SELECT turn_id FROM canonical_turns WHERE chat_id=? AND legacy_turn_index=?",
+                    (chat_id, index),
+                ).fetchone()[0]
+                conn.execute(
+                    "INSERT INTO chatgpt_web_requests(chat_id,revision,device_id,client_send_id,"
+                    "fingerprint,turn_index,turn_id) VALUES(?,?,?,?,?,?,?)",
+                    (*key, fingerprint, index, turn_id),
+                )
+                conn.execute("UPDATE chats SET updated_at=MAX(updated_at,?) WHERE id=?", (now, chat_id))
+            return {"accepted": True, "chat_id": chat_id, "revision": revision, "device_id": device_id,
+                    "client_send_id": client_send_id, "turn_index": index, "turn_id": turn_id}
 
     def claim_native_tool_turn(self, chat_id, index, scope, revision, session_key, session_id, queued, pending):
         """Commit the exact FIFO entry before starting a native request."""
