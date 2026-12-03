@@ -61,9 +61,13 @@ class ChatRequestsMixin:
     def _submit_desktop_web(self, chat, question, settings, attachments):
         if getattr(self, "_closing", False):
             return False, "程序正在关闭"
-        if reason := web_chat_worker.unavailable_reason(force_refresh=True):
-            return False, reason
-        active_mode = web_chat_worker.mode()
+        web_state = web_chat_worker.resolve_state(allow_network=False)
+        if web_state.get("reason") or not web_state.get("mode"):
+            if web_state.get("stale") and hasattr(self, "_request_chatgpt_web_catalog"):
+                self._request_chatgpt_web_catalog(force_refresh=True, update_status=False)
+            return False, web_state.get("reason") or web_chat_worker.status_for_state(web_state)
+        active_mode = web_state["mode"]
+        resolved_cdp_url = str(web_state.get("cdp_url") or "").strip() or None
         if not chat or chat.get("model") != "chatgpt_web/main":
             return False, "请选择网页版并新建聊天。"
         if attachments or not question.strip():
@@ -98,10 +102,28 @@ class ChatRequestsMixin:
                 question=question,
                 choices=choices,
                 draft=draft,
+                cdp_url=resolved_cdp_url,
             )
+        if active_mode != "local_fixture":
+            return False, web_chat_worker.status_for_state(web_state)
         ready = bindings.app.threading.Event()
         receipt = None
         worker = None
+
+        def owner_revision_is_current() -> bool:
+            if self._visible_clear_owner() != owner or self._clear_pending_for(owner):
+                return False
+            chat_obj = self._current_chat_state if self.view_mode != "history" else self._find_archived_chat(owner)
+            if isinstance(chat_obj, dict):
+                chat_rev = chat_obj.get("revision")
+                if chat_rev is not None and int(chat_rev) != revision:
+                    return False
+            try:
+                with store.busy_timeout(0):
+                    latest = store.load_chat_summary(owner)
+            except sqlite3.Error:
+                return False
+            return latest is not None and int(latest.get("revision") or 0) == revision
 
         def project(message):
             self._desktop_web_workers.discard(worker)
@@ -110,7 +132,7 @@ class ChatRequestsMixin:
             if getattr(self, "_closing", False):
                 return
             if receipt is None:
-                if message and self._visible_clear_owner() == owner:
+                if message and owner_revision_is_current():
                     self.SetStatusText(message)
                 return
             self._show_admitted_web_turn(receipt)
@@ -148,7 +170,8 @@ class ChatRequestsMixin:
             except sqlite3.Error:
                 self.SetStatusText("暂时无法保存网页请求，问题已保留。")
             finally:
-                preparations.pop(owner, None)
+                if preparations.get(owner) is ready:
+                    preparations.pop(owner, None)
                 ready.set()
 
         def run():
@@ -188,7 +211,8 @@ class ChatRequestsMixin:
             self._desktop_web_workers.add(worker)
             bindings.app.threading.Thread(target=run, daemon=True, name="mc-desktop-web").start()
         except (OSError, RuntimeError):
-            preparations.pop(owner, None)
+            if preparations.get(owner) is ready:
+                preparations.pop(owner, None)
             if worker is not None:
                 self._desktop_web_workers.discard(worker)
                 worker.close()
@@ -196,42 +220,21 @@ class ChatRequestsMixin:
         self.SetStatusText("正在准备本机网页测试。")
         return True, ""
 
-    def _submit_desktop_web_cdp(self, *, owner, revision, question, choices, draft):
+    def _submit_desktop_web_cdp(self, *, owner, revision, question, choices, draft, cdp_url=None):
         store = self.chat_store
         preparations = self._desktop_web_preparations
 
         # Non-blocking main-thread precheck against authoritative SQLite state.
-        expected_session_id = None
-        expected_session_url = None
-        expected_turn_count = 0
         try:
             with store.busy_timeout(0):
-                summary = store.load_chat_summary(owner)
-                if (summary is None or summary.get("model") != "chatgpt_web/main"
-                        or int(summary.get("revision") or 1) != revision):
-                    return False, "目标网页聊天已清空、移除或更换模型。"
-                assigned_owner = store.get_meta(f"web-chat-owner:{owner}")
-                if assigned_owner and assigned_owner != "mc":
-                    return False, "此网页聊天属于另一发送来源，请新建聊天。"
-                expected_turn_count = int(summary.get("turn_count") or 0)
-                if expected_turn_count > 0:
-                    _total, page = store.load_turns_page(owner, limit=1)
-                    if not page:
-                        return False, "上轮网页会话尚未确认或无法恢复。请新建聊天。"
-                    last_turn = page[-1] if isinstance(page[-1], dict) else {}
-                    if last_turn.get("question_origin") == "rc":
-                        return False, "此网页聊天属于另一发送来源，请新建聊天。"
-                    last_session = last_turn.get("web_session")
-                    if (last_turn.get("request_status") != "done"
-                            or not isinstance(last_session, dict)
-                            or last_session.get("owner") != owner
-                            or last_session.get("revision") != revision
-                            or not str(last_session.get("id") or "").strip()):
-                        return False, "上轮网页会话尚未确认或无法恢复。请新建聊天。"
-                    expected_session_id = str(last_session["id"]).strip()
-                    expected_session_url = str(last_session.get("url") or "").strip() or None
+                continuation = store.load_desktop_web_continuation_state(owner, revision)
         except sqlite3.Error:
             return False, "暂时无法读取网页聊天状态，问题已保留，请重试。"
+        if not continuation.get("ok"):
+            return False, str(continuation.get("message") or "上轮网页会话尚未确认或无法恢复。请新建聊天。")
+        expected_turn_count = int(continuation.get("turn_count") or 0)
+        expected_session_id = continuation.get("session_id")
+        expected_session_url = continuation.get("session_url")
 
         def _env_float(name: str, default: float, minimum: float) -> float:
             try:
@@ -256,6 +259,16 @@ class ChatRequestsMixin:
         poll_interval = _env_float("MC_CHATGPT_POLL_INTERVAL", 0.4, 0.05)
         stability_checks = _env_int("MC_CHATGPT_STABILITY_CHECKS", 2, 1)
 
+        active_targets = getattr(self, "_desktop_web_active_targets", None)
+        if active_targets is None:
+            active_targets = self._desktop_web_active_targets = set()
+        target_lock = getattr(self, "_desktop_web_target_lock", None)
+        if target_lock is None:
+            target_lock = self._desktop_web_target_lock = bindings.app.threading.Lock()
+        blank_prepare_lock = getattr(self, "_desktop_web_blank_prepare_lock", None)
+        if blank_prepare_lock is None:
+            blank_prepare_lock = self._desktop_web_blank_prepare_lock = bindings.app.threading.Lock()
+
         ready = bindings.app.threading.Event()
         receipt = None
         worker = None
@@ -267,6 +280,21 @@ class ChatRequestsMixin:
                 else self._visible_clear_owner()
             )
             return bool(visible and visible == chat_id)
+
+        def owner_revision_is_current() -> bool:
+            if self._visible_clear_owner() != owner or self._clear_pending_for(owner):
+                return False
+            chat_obj = self._current_chat_state if self.view_mode != "history" else self._find_archived_chat(owner)
+            if isinstance(chat_obj, dict):
+                chat_rev = chat_obj.get("revision")
+                if chat_rev is not None and int(chat_rev) != revision:
+                    return False
+            try:
+                with store.busy_timeout(0):
+                    latest = store.load_chat_summary(owner)
+            except sqlite3.Error:
+                return False
+            return latest is not None and int(latest.get("revision") or 0) == revision
 
         def target_turn_is_current() -> bool:
             if receipt is None:
@@ -296,7 +324,7 @@ class ChatRequestsMixin:
                     return False
             return True
 
-        def project(message: str) -> None:
+        def project(message: str, restore_draft: bool = False) -> None:
             if worker is not None:
                 self._desktop_web_workers.discard(worker)
             if preparations.get(owner) is ready:
@@ -304,12 +332,17 @@ class ChatRequestsMixin:
             if getattr(self, "_closing", False):
                 return
             if receipt is None:
-                if message and self._visible_clear_owner() == owner and not self._clear_pending_for(owner):
+                if message and owner_revision_is_current():
                     self.SetStatusText(message)
                 return
             self._show_admitted_web_turn(receipt)
-            if message and target_turn_is_current():
-                self.SetStatusText(message)
+            if target_turn_is_current():
+                if (restore_draft and self._visible_clear_owner() == owner
+                        and not self.input_edit.GetValue()
+                        and not getattr(self, "_pending_input_attachments", None)):
+                    self.input_edit.ChangeValue(draft)
+                if message:
+                    self.SetStatusText(message)
 
         def admit() -> None:
             nonlocal receipt
@@ -353,20 +386,44 @@ class ChatRequestsMixin:
             except sqlite3.Error:
                 self.SetStatusText("暂时无法保存网页请求，问题已保留。")
             finally:
-                preparations.pop(owner, None)
+                if preparations.get(owner) is ready:
+                    preparations.pop(owner, None)
                 ready.set()
 
         def run() -> None:
             message = "ChatGPT 网页提交进程未就绪，问题已保留，请重试。"
+            restore_draft = False
+            claimed_target_id = ""
             try:
                 if not worker.wait_ready():
                     return
-                prep = worker.prepare({
-                    "expected_session_id": expected_session_id,
-                    "expected_session_url": expected_session_url,
-                    "timeout": prepare_timeout,
-                    "poll_interval": min(poll_interval, 0.25),
-                })
+
+                def _do_prepare():
+                    with target_lock:
+                        excluded = sorted(active_targets)
+                    prep_req = {
+                        "expected_session_id": expected_session_id,
+                        "expected_session_url": expected_session_url,
+                        "excluded_target_ids": excluded,
+                        "timeout": prepare_timeout,
+                        "poll_interval": min(poll_interval, 0.25),
+                    }
+                    if cdp_url is not None:
+                        prep_req["cdp_url"] = cdp_url
+                    prep_res = worker.prepare(prep_req)
+                    tid = str((prep_res or {}).get("target_id") or "").strip() if isinstance(prep_res, dict) else ""
+                    if isinstance(prep_res, dict) and prep_res.get("status") == "prepared" and tid:
+                        with target_lock:
+                            active_targets.add(tid)
+                        return prep_res, tid
+                    return prep_res, ""
+
+                if expected_session_id is None:
+                    with blank_prepare_lock:
+                        prep, claimed_target_id = _do_prepare()
+                else:
+                    prep, claimed_target_id = _do_prepare()
+
                 if not isinstance(prep, dict) or prep.get("status") != "prepared":
                     message = str((prep or {}).get("message") or "ChatGPT 网页尚未就绪，问题已保留，请重试。")
                     return
@@ -387,15 +444,19 @@ class ChatRequestsMixin:
                     k: receipt[k]
                     for k in ("chat_id", "revision", "device_id", "client_send_id", "turn_index", "turn_id")
                 }
-                result = worker.send({
+                send_req = {
                     "receipt": send_receipt,
                     "question": question,
                     "expected_session_id": expected_session_id,
                     "timeout": submit_timeout,
                     "poll_interval": poll_interval,
                     "stability_checks": stability_checks,
-                })
+                }
+                if cdp_url is not None:
+                    send_req["cdp_url"] = cdp_url
+                result = worker.send(send_req)
                 status = str((result or {}).get("status") or "")
+                dispatched = (result or {}).get("dispatched") if isinstance(result, dict) else None
                 if status == "ok":
                     reconciled = None
                     for attempt in range(4):
@@ -420,6 +481,21 @@ class ChatRequestsMixin:
                         message = ""
                     else:
                         message = "未能确认 ChatGPT 网页回答归属，原轮次保持待核对。"
+                elif dispatched is False:
+                    message = str((result or {}).get("message") or "提交前 ChatGPT 网页状态已变化，未提交问题。")
+                    marked = None
+                    for attempt in range(4):
+                        try:
+                            with store.busy_timeout(0.75):
+                                marked = store.mark_desktop_web_undispatched_failed(receipt, message)
+                            break
+                        except sqlite3.OperationalError as exc:
+                            code = getattr(exc, "sqlite_errorcode", 0) & 255
+                            if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or attempt == 3:
+                                raise
+                            bindings.app.time.sleep(0.05)
+                    if isinstance(marked, dict) and marked.get("outcome") in {"marked", "already_marked"}:
+                        restore_draft = True
                 elif status == "needs_manual_action":
                     message = str(result.get("message") or "ChatGPT 网页需要人工完成登录或验证，原轮次保持待核对。")
                 elif status == "pending_verification":
@@ -432,18 +508,22 @@ class ChatRequestsMixin:
                 if receipt is not None:
                     message = "ChatGPT 网页处理结果未知。重开聊天不会自动重发，可稍后右键读取回答。"
             finally:
+                if claimed_target_id:
+                    with target_lock:
+                        active_targets.discard(claimed_target_id)
                 try:
                     worker.close()
                 finally:
-                    self._call_after_if_alive(project, message)
+                    self._call_after_if_alive(project, message, restore_draft)
 
         try:
-            worker = web_chat_worker.DesktopWebSubmitWorker(timeout=submit_timeout)
+            worker = web_chat_worker.DesktopWebSubmitWorker(timeout=prepare_timeout + submit_timeout)
             preparations[owner] = ready
             self._desktop_web_workers.add(worker)
             bindings.app.threading.Thread(target=run, daemon=True, name="mc-desktop-web-submit").start()
         except (OSError, RuntimeError):
-            preparations.pop(owner, None)
+            if preparations.get(owner) is ready:
+                preparations.pop(owner, None)
             if worker is not None:
                 self._desktop_web_workers.discard(worker)
                 worker.close()
@@ -1925,7 +2005,7 @@ class ChatRequestsMixin:
                 tool_settings, _ = self._chat_tool_settings_selection(
                     candidate, "chatgpt_web", resolved_model, candidate_turns)
                 if not any(tool_settings.get(k) for k in ("model", "effort")):
-                    tool_settings = effective_tool_settings("chatgpt_web", web_chat_worker.catalog(), tool_settings)
+                    tool_settings = effective_tool_settings("chatgpt_web", web_chat_worker.catalog(allow_network=False), tool_settings)
             return self._submit_desktop_web(candidate, q, tool_settings or {}, requested_attachments)
         if source == "local" and (candidate or {}).get("model") == "chatgpt_web/main":
             return False, "此聊天使用网页版。请选回网页版或新建聊天。"

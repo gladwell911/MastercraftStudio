@@ -25,6 +25,7 @@ CDP_EFFORTS = (("default", "网页默认"),)
 _PROBE_LOCK = threading.Lock()
 _PROBE_CACHE = None
 _PROBE_TTL_SECONDS = 1.5
+_PROBE_INFLIGHT = {}  # env_key -> list[callable]
 
 
 DRIVER = """<script nonce="mc-fixture">
@@ -45,12 +46,41 @@ def invalidate_probe_cache():
 def _probe_env_key():
     return (
         os.environ.get("MC_LOCAL_WEB_CHAT_TEST") or "",
-        os.environ.get("MC_CHATGPT_CDP_URL") or "",
-        os.environ.get("MC_CHATGPT_ALLOWED_ORIGINS") or "",
+        (os.environ.get("MC_CHATGPT_CDP_URL") or "").strip(),
+        (os.environ.get("MC_CHATGPT_ALLOWED_ORIGINS") or "").strip(),
+        str(getattr(chatgpt_web_reader, "DEFAULT_CDP_URL", "") or "").strip(),
+        os.environ.get("MC_CHATGPT_DISABLE_DEFAULT_PROBE") or "",
     )
 
 
-def _probe_cdp(force_refresh=False):
+def _state_from_cdp_probe(probe, *, env_key, stale=False):
+    if probe.get("ready"):
+        return {
+            "mode": "cdp",
+            "reason": "",
+            "cdp_url": str(probe.get("cdp_url") or ""),
+            "probe": dict(probe),
+            "stale": bool(stale),
+            "env_key": env_key,
+        }
+    if probe.get("explicit"):
+        if probe.get("reason") == "invalid_cdp_config":
+            reason = f"ChatGPT 网页自动服务未就绪：{probe.get('message') or 'CDP 配置无效。'}"
+        else:
+            reason = f"ChatGPT 网页自动服务未就绪，无法连接已配置的本机 Chrome 调试端口（{probe.get('cdp_url') or ''}）。"
+    else:
+        reason = "ChatGPT 网页自动服务未就绪，尚未配置获准的页面适配器。"
+    return {
+        "mode": "",
+        "reason": reason,
+        "cdp_url": str(probe.get("cdp_url") or ""),
+        "probe": dict(probe),
+        "stale": bool(stale),
+        "env_key": env_key,
+    }
+
+
+def _probe_cdp(force_refresh=False, *, timeout=0.25):
     global _PROBE_CACHE
     env_key = _probe_env_key()
     now = time.monotonic()
@@ -59,67 +89,218 @@ def _probe_cdp(force_refresh=False):
             cached = _PROBE_CACHE
             if cached is not None and cached[0] == env_key and cached[1] > now:
                 return dict(cached[2])
-    result = chatgpt_web_reader.probe_cdp_chatgpt_ready(timeout=0.25)
+    result = chatgpt_web_reader.probe_cdp_chatgpt_ready(timeout=timeout)
     with _PROBE_LOCK:
         _PROBE_CACHE = (env_key, time.monotonic() + _PROBE_TTL_SECONDS, dict(result))
     return result
 
 
-def mode(force_refresh=False):
-    if os.environ.get("MC_LOCAL_WEB_CHAT_TEST") == "1":
-        return "local_fixture"
-    probe = _probe_cdp(force_refresh=force_refresh)
-    return "cdp" if probe.get("ready") else ""
+def resolve_state(*, force_refresh=False, allow_network=None, timeout=0.25):
+    """Return a single atomic snapshot of (mode, reason, cdp_url) without TOCTOU or local_fixture leakage.
 
-
-def unavailable_reason(force_refresh=False):
+    When allow_network is False (or omitted with force_refresh=False), this function performs
+    ZERO synchronous network I/O and is safe to call on the wx main thread.
+    """
+    env_key = _probe_env_key()
     if os.environ.get("MC_LOCAL_WEB_CHAT_TEST") == "1":
         if not FIXTURE.is_file():
-            return "本机网页测试未就绪，缺少随源码提供的测试页面。"
+            return {
+                "mode": "",
+                "reason": "本机网页测试未就绪，缺少随源码提供的测试页面。",
+                "cdp_url": "",
+                "probe": None,
+                "stale": False,
+                "env_key": env_key,
+            }
         try:
             find_chrome()
         except (OSError, RuntimeError):
-            return "本机网页测试未就绪，未找到已安装的 Google Chrome。"
-        return ""
-    probe = _probe_cdp(force_refresh=force_refresh)
-    if probe.get("ready"):
-        return ""
-    if probe.get("explicit"):
-        if probe.get("reason") == "invalid_cdp_config":
-            return f"ChatGPT 网页自动服务未就绪：{probe.get('message') or 'CDP 配置无效。'}"
-        return f"ChatGPT 网页自动服务未就绪，无法连接已配置的本机 Chrome 调试端口（{probe.get('cdp_url') or ''}）。"
+            return {
+                "mode": "",
+                "reason": "本机网页测试未就绪，未找到已安装的 Google Chrome。",
+                "cdp_url": "",
+                "probe": None,
+                "stale": False,
+                "env_key": env_key,
+            }
+        return {
+            "mode": "local_fixture",
+            "reason": "",
+            "cdp_url": "",
+            "probe": None,
+            "stale": False,
+            "env_key": env_key,
+        }
+
+    net_allowed = bool(force_refresh) if allow_network is None else bool(allow_network)
+    if net_allowed:
+        probe = _probe_cdp(force_refresh=force_refresh, timeout=timeout)
+        return _state_from_cdp_probe(probe, env_key=env_key, stale=False)
+
+    # Pure non-blocking cached/local evaluation (safe for wx main thread).
+    now = time.monotonic()
+    with _PROBE_LOCK:
+        cached = _PROBE_CACHE
+    if cached is not None and cached[0] == env_key:
+        stale = cached[1] <= now
+        return _state_from_cdp_probe(dict(cached[2]), env_key=env_key, stale=stale)
+
+    # Cache cold: validate explicit MC_CHATGPT_CDP_URL purely locally (zero network I/O).
+    env_cdp = (os.environ.get("MC_CHATGPT_CDP_URL") or "").strip()
+    if env_cdp:
+        try:
+            cdp_base, _host, _port = chatgpt_web_reader.validate_cdp_url(None)
+            chatgpt_web_reader.resolve_allowed_origins(None)
+        except ValueError as exc:
+            return {
+                "mode": "",
+                "reason": f"ChatGPT 网页自动服务未就绪：{exc}",
+                "cdp_url": env_cdp,
+                "probe": {
+                    "ready": False,
+                    "reason": "invalid_cdp_config",
+                    "message": str(exc),
+                    "cdp_url": env_cdp,
+                    "explicit": True,
+                },
+                "stale": False,
+                "env_key": env_key,
+            }
+        return {
+            "mode": "cdp",
+            "reason": "",
+            "cdp_url": cdp_base,
+            "probe": None,
+            "stale": True,
+            "env_key": env_key,
+        }
+
+    # No explicit CDP URL and no cached probe yet.
+    default_disabled = os.environ.get("MC_CHATGPT_DISABLE_DEFAULT_PROBE") == "1"
+    return {
+        "mode": "",
+        "reason": "ChatGPT 网页自动服务未就绪，尚未配置获准的页面适配器。",
+        "cdp_url": "",
+        "probe": None,
+        "stale": not default_disabled,
+        "env_key": env_key,
+    }
+
+
+def refresh_probe_async(callback=None, *, force_refresh=False):
+    """Refresh CDP readiness off the main thread and invoke callback(state) when complete."""
+    if os.environ.get("MC_LOCAL_WEB_CHAT_TEST") == "1":
+        state = resolve_state(allow_network=False)
+        if callable(callback):
+            callback(state)
+        return False
+    env_key = _probe_env_key()
+    if not (os.environ.get("MC_CHATGPT_CDP_URL") or "").strip() and os.environ.get("MC_CHATGPT_DISABLE_DEFAULT_PROBE") == "1":
+        state = resolve_state(allow_network=False)
+        if callable(callback):
+            callback(state)
+        return False
+
+    now = time.monotonic()
+    with _PROBE_LOCK:
+        if not force_refresh and _PROBE_CACHE is not None and _PROBE_CACHE[0] == env_key and _PROBE_CACHE[1] > now:
+            state = _state_from_cdp_probe(dict(_PROBE_CACHE[2]), env_key=env_key, stale=False)
+            deliver_immediately = True
+        else:
+            deliver_immediately = False
+            callbacks = _PROBE_INFLIGHT.get(env_key)
+            if callbacks is not None:
+                if callable(callback):
+                    callbacks.append(callback)
+                return True
+            _PROBE_INFLIGHT[env_key] = [callback] if callable(callback) else []
+    if deliver_immediately:
+        if callable(callback):
+            callback(state)
+        return False
+
+    def _run():
+        try:
+            state = resolve_state(force_refresh=True, allow_network=True, timeout=1.0)
+        except Exception:
+            state = {
+                "mode": "",
+                "reason": "ChatGPT 网页自动服务未就绪，尚未配置获准的页面适配器。",
+                "cdp_url": "",
+                "probe": None,
+                "stale": False,
+                "env_key": env_key,
+            }
+        with _PROBE_LOCK:
+            listeners = _PROBE_INFLIGHT.pop(env_key, ())
+        for listener in listeners:
+            try:
+                listener(state)
+            except Exception:
+                pass
+
+    threading.Thread(target=_run, daemon=True, name="mc-chatgpt-web-probe").start()
+    return True
+
+
+def status_for_state(state):
+    if not isinstance(state, dict):
+        return "ChatGPT 网页自动服务未就绪，尚未配置获准的页面适配器。"
+    if state.get("reason"):
+        return str(state["reason"])
+    active_mode = state.get("mode")
+    if active_mode == "cdp":
+        return "已连接本机受管 Chrome 的 ChatGPT 网页，可直接提问并自动回填回复。"
+    if active_mode == "local_fixture":
+        return "当前为本机 Chrome 测试页，真实 ChatGPT 网页自动服务未就绪。"
     return "ChatGPT 网页自动服务未就绪，尚未配置获准的页面适配器。"
 
 
-def enabled(force_refresh=False):
-    return not unavailable_reason(force_refresh=force_refresh)
-
-
-def status(force_refresh=False):
-    reason = unavailable_reason(force_refresh=force_refresh)
-    if reason:
-        return reason
-    if mode() == "cdp":
-        return "已连接本机受管 Chrome 的 ChatGPT 网页，可直接提问并自动回填回复。"
-    return "当前为本机 Chrome 测试页，真实 ChatGPT 网页自动服务未就绪。"
-
-
-def catalog(force_refresh=False):
-    if reason := unavailable_reason(force_refresh=force_refresh):
+def catalog_for_state(state):
+    if not isinstance(state, dict) or state.get("reason"):
+        reason = (state.get("reason") if isinstance(state, dict) else "") or "ChatGPT 网页自动服务未就绪，尚未配置获准的页面适配器。"
         return {"models": [("", reason)]}
-    if mode() == "cdp":
+    active_mode = state.get("mode")
+    if active_mode == "cdp":
         return {
             "models": CDP_MODELS,
             "model_options": {
                 model: {"efforts": CDP_EFFORTS, "speeds": []} for model, _ in CDP_MODELS
             },
         }
-    return {"models": MODELS, "model_options": {
-        model: {"efforts": EFFORTS, "speeds": []} for model, _ in MODELS}}
+    if active_mode == "local_fixture":
+        return {
+            "models": MODELS,
+            "model_options": {
+                model: {"efforts": EFFORTS, "speeds": []} for model, _ in MODELS
+            },
+        }
+    return {"models": [("", "ChatGPT 网页自动服务未就绪，尚未配置获准的页面适配器。")]}
+
+
+def mode(force_refresh=False, *, allow_network=None):
+    return resolve_state(force_refresh=force_refresh, allow_network=allow_network)["mode"]
+
+
+def unavailable_reason(force_refresh=False, *, allow_network=None):
+    return resolve_state(force_refresh=force_refresh, allow_network=allow_network)["reason"]
+
+
+def enabled(force_refresh=False, *, allow_network=None):
+    state = resolve_state(force_refresh=force_refresh, allow_network=allow_network)
+    return bool(state["mode"]) and not state["reason"]
+
+
+def status(force_refresh=False, *, allow_network=None):
+    return status_for_state(resolve_state(force_refresh=force_refresh, allow_network=allow_network))
+
+
+def catalog(force_refresh=False, *, allow_network=None):
+    return catalog_for_state(resolve_state(force_refresh=force_refresh, allow_network=allow_network))
 
 
 def supported(settings, *, current_mode=None):
-    active_mode = current_mode if current_mode is not None else mode()
+    active_mode = current_mode if current_mode is not None else mode(allow_network=False)
     if active_mode == "cdp":
         return settings.get("model") in dict(CDP_MODELS) and settings.get("effort") in dict(CDP_EFFORTS)
     if active_mode == "local_fixture":

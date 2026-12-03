@@ -46,7 +46,14 @@ def _extract_valid_port(parsed, scheme: str) -> int | None:
 
 def validate_cdp_url(cdp_url: str | None = None) -> tuple[str, str, int]:
     """Validate and normalize a local loopback CDP HTTP endpoint."""
-    raw_input = str(cdp_url if cdp_url is not None else (os.environ.get("MC_CHATGPT_CDP_URL") or DEFAULT_CDP_URL))
+    if cdp_url is None:
+        env_raw = os.environ.get("MC_CHATGPT_CDP_URL")
+        if env_raw is not None and str(env_raw).strip():
+            raw_input = str(env_raw)
+        else:
+            raw_input = DEFAULT_CDP_URL
+    else:
+        raw_input = str(cdp_url)
     if _has_control_chars(raw_input):
         raise ValueError("CDP 地址无效。")
     raw = raw_input.strip()
@@ -151,12 +158,23 @@ def probe_cdp_chatgpt_ready(
     timeout: float = 0.25,
 ) -> dict[str, Any]:
     """Lightweight loopback CDP readiness probe for ChatGPT web desktop auto-submit."""
-    explicit = bool(cdp_url is not None and str(cdp_url).strip()) or bool(
-        (os.environ.get("MC_CHATGPT_CDP_URL") or "").strip()
+    env_cdp = (os.environ.get("MC_CHATGPT_CDP_URL") or "").strip()
+    explicit = bool(cdp_url is not None and str(cdp_url).strip()) or bool(env_cdp)
+    raw_display = (
+        str(cdp_url).strip()
+        if cdp_url is not None
+        else (env_cdp or str(DEFAULT_CDP_URL).strip())
     )
-    raw_display = str(
-        cdp_url if cdp_url is not None else (os.environ.get("MC_CHATGPT_CDP_URL") or DEFAULT_CDP_URL)
-    ).strip()
+    if not explicit and os.environ.get("MC_CHATGPT_DISABLE_DEFAULT_PROBE") == "1":
+        return {
+            "ready": False,
+            "reason": "default_probe_disabled",
+            "message": "本机默认 Chrome 调试端口探测已禁用。",
+            "cdp_url": raw_display,
+            "explicit": False,
+            "matched_pages": 0,
+            "has_auth_page": False,
+        }
     try:
         cdp_base, _host, _port = validate_cdp_url(cdp_url)
         validated_origins = resolve_allowed_origins(allowed_origins)
@@ -266,6 +284,19 @@ def is_auth_page_url(url: str) -> bool:
     if (host == "chatgpt.com" or host.endswith(".chatgpt.com")) and ("/auth/" in path or path.startswith("/u/login")):
         return True
     return False
+
+
+def is_new_chat_home_url(url: str) -> bool:
+    """Return True only when the URL points to the clean new-chat root path (not /gpts, /library, etc.)."""
+    raw = str(url or "").strip()
+    if not raw or _has_control_chars(raw):
+        return False
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return False
+    path = (parsed.path or "").strip()
+    return path in ("", "/")
 
 
 def extract_session_id(url: str) -> str:
@@ -864,6 +895,11 @@ _INSPECT_PAGE_JS = r"""
     ""
   );
 
+  function isInExcludedContainer(el) {
+    if (!el || !el.closest) return false;
+    return Boolean(el.closest("[data-message-author-role], nav, aside, [role='dialog']"));
+  }
+
   const composerSelectors = [
     "#prompt-textarea",
     "div#prompt-textarea[contenteditable='true']",
@@ -880,7 +916,7 @@ _INSPECT_PAGE_JS = r"""
   for (const sel of composerSelectors) {
     const nodes = Array.from(document.querySelectorAll(sel));
     for (const el of nodes) {
-      if (!isVisible(el)) continue;
+      if (!isVisible(el) || isInExcludedContainer(el)) continue;
       if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
         if (el.disabled || el.readOnly) continue;
         composerEl = el;
@@ -1513,8 +1549,9 @@ def _wait_for_target_inspection(
     deadline: float,
     *,
     expected_session_id: str | None = None,
+    expect_history: bool = False,
     poll_interval: float = 0.2,
-    composer_grace: float = 0.8,
+    composer_grace: float | None = None,
 ) -> dict[str, Any] | None:
     """Wait until a target page finishes loading and stabilizes enough for prepare checks."""
     complete_since: float | None = None
@@ -1562,9 +1599,12 @@ def _wait_for_target_inspection(
             if complete_since is None:
                 complete_since = now
             sid_ok = (not expected_session_id) or (info.get("resolvedSessionId") == expected_session_id)
-            if sid_ok and (info.get("hasComposer") or info.get("isStreaming")):
+            history_ok = (not expect_history) or bool(info.get("turns"))
+            if sid_ok and info.get("isStreaming"):
                 return info
-            if now - complete_since >= composer_grace:
+            if sid_ok and history_ok and info.get("hasComposer"):
+                return info
+            if composer_grace is not None and (now - complete_since >= composer_grace):
                 return info
         time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
     return last_info
@@ -1603,6 +1643,7 @@ def _evaluate_prepared_info(
     cdp_base: str,
     cdp_port: int,
     target_id: str,
+    require_history: bool = False,
 ) -> dict[str, Any]:
     def _cleanup_if_created() -> None:
         if created_target and target_id:
@@ -1658,6 +1699,14 @@ def _evaluate_prepared_info(
             "message": "目标 ChatGPT 网页正在生成回答，请等待生成完成后再发送，问题已保留。",
             "page_url": str(info.get("url") or ""),
         }
+    if require_history and expected_session_id and not info.get("turns"):
+        _cleanup_if_created()
+        return {
+            "status": "not_ready",
+            "reason": "history_not_loaded",
+            "message": "原 ChatGPT 网页会话历史尚未加载完成，问题已保留，请等待页面加载后重试。",
+            "page_url": str(info.get("url") or ""),
+        }
     if not info.get("hasComposer"):
         _cleanup_if_created()
         return {
@@ -1688,6 +1737,7 @@ def prepare_chatgpt_web_target(
     expected_session_url: str | None = None,
     allowed_origins: list[str] | tuple[str, ...] | None = None,
     base_url: str | None = None,
+    excluded_target_ids: list[str] | tuple[str, ...] | set[str] | None = None,
     timeout: float = 15.0,
     poll_interval: float = 0.2,
 ) -> dict[str, Any]:
@@ -1700,6 +1750,7 @@ def prepare_chatgpt_web_target(
 
     exp_session = str(expected_session_id or "").strip() or None
     exp_url = str(expected_session_url or "").strip() or None
+    excluded_ids = {str(x or "").strip() for x in (excluded_target_ids or ()) if str(x or "").strip()}
     if exp_url and (not is_allowed_page_url(exp_url, validated_origins) or (exp_session and extract_session_id(exp_url) != exp_session)):
         exp_url = None
 
@@ -1736,14 +1787,24 @@ def prepare_chatgpt_web_target(
         ]
         if matching_targets:
             target = matching_targets[0]
+            target_tid = str(target.get("id") or "")
+            if target_tid in excluded_ids:
+                return {
+                    "status": "busy",
+                    "reason": "page_busy",
+                    "message": "目标 ChatGPT 网页会话正在处理另一条提问，请稍候再试，问题已保留。",
+                    "page_url": str(target.get("url") or ""),
+                }
             info = _wait_for_target_inspection(
                 cdp_base,
                 cdp_port,
-                str(target.get("id") or ""),
+                target_tid,
                 validated_origins,
                 deadline,
                 expected_session_id=exp_session,
+                expect_history=True,
                 poll_interval=interval,
+                composer_grace=None,
             )
             return _evaluate_prepared_info(
                 info,
@@ -1751,7 +1812,8 @@ def prepare_chatgpt_web_target(
                 created_target=False,
                 cdp_base=cdp_base,
                 cdp_port=cdp_port,
-                target_id=str(target.get("id") or ""),
+                target_id=target_tid,
+                require_history=True,
             )
 
         # No open tab for exp_session: verify existing allowed tabs are not all blocked before opening one.
@@ -1759,6 +1821,8 @@ def prepare_chatgpt_web_target(
         for target in allowed_pages:
             if time.monotonic() >= deadline:
                 break
+            if str(target.get("id") or "") in excluded_ids:
+                continue
             try:
                 inspected = _inspect_and_annotate(target, cdp_port, deadline, validated_origins)
             except (CDPError, TimeoutError, OSError, RuntimeError, ValueError, websocket.WebSocketException):
@@ -1813,7 +1877,9 @@ def prepare_chatgpt_web_target(
             validated_origins,
             deadline,
             expected_session_id=exp_session,
+            expect_history=True,
             poll_interval=interval,
+            composer_grace=None,
         )
         return _evaluate_prepared_info(
             info,
@@ -1822,23 +1888,31 @@ def prepare_chatgpt_web_target(
             cdp_base=cdp_base,
             cdp_port=cdp_port,
             target_id=new_target_id,
+            require_history=True,
         )
 
-    # Case 2: New independent chat (never contaminate existing conversation tabs).
+    # Case 2: New independent chat (never contaminate existing conversation tabs or in-flight targets).
+    candidate_pages = [item for item in allowed_pages if str(item.get("id") or "") not in excluded_ids]
     inspections: list[dict[str, Any]] = []
-    for target in allowed_pages:
-        if time.monotonic() >= deadline:
+    for target in candidate_pages:
+        now = time.monotonic()
+        if now >= deadline:
             break
+        remaining = deadline - now
+        target_url = str(target.get("url") or "")
+        is_home = is_new_chat_home_url(target_url)
+        per_tab_budget = min(remaining, 6.0 if is_home else 2.0)
+        per_tab_grace = min(2.2, max(1.0, remaining * 0.5)) if is_home else 0.4
         try:
             inspected = _wait_for_target_inspection(
                 cdp_base,
                 cdp_port,
                 str(target.get("id") or ""),
                 validated_origins,
-                min(deadline, time.monotonic() + 3.0),
+                now + per_tab_budget,
                 expected_session_id=None,
                 poll_interval=interval,
-                composer_grace=0.5,
+                composer_grace=per_tab_grace,
             )
         except (CDPError, TimeoutError, OSError, RuntimeError, ValueError, websocket.WebSocketException):
             continue
@@ -1865,8 +1939,14 @@ def prepare_chatgpt_web_target(
             "page_url": str(auth_pages[0].get("url") or ""),
         }
 
-    # Reuse an already-open clean blank home tab when available; report busy/missing composer if blank tab is unusable.
-    blank_pages = [item for item in usable if not item.get("resolvedSessionId") and not item.get("turns")]
+    # Reuse an already-open clean blank home tab (path == '/' only, not /gpts or /library) when available.
+    blank_pages = [
+        item for item in usable
+        if str(item.get("targetId") or "") not in excluded_ids
+        and not item.get("resolvedSessionId")
+        and not item.get("turns")
+        and is_new_chat_home_url(str(item.get("url") or ""))
+    ]
     if blank_pages:
         ready_blank = [item for item in blank_pages if not item.get("isStreaming") and item.get("hasComposer")]
         chosen = ready_blank[0] if ready_blank else blank_pages[0]
@@ -1879,7 +1959,7 @@ def prepare_chatgpt_web_target(
             target_id=str(chosen.get("targetId") or ""),
         )
 
-    # All existing tabs carry prior conversations (or none are open): open a fresh tab so existing tabs stay untouched.
+    # All existing tabs carry prior conversations, are non-home routes, or are in-flight: open a fresh tab.
     origin = _resolve_origin_for_new_target(
         base_url=base_url,
         usable_pages=usable,
@@ -1909,6 +1989,7 @@ def prepare_chatgpt_web_target(
         deadline,
         expected_session_id=None,
         poll_interval=interval,
+        composer_grace=None,
     )
     return _evaluate_prepared_info(
         info,
@@ -1952,6 +2033,11 @@ _COMPOSER_HELPER_JS = r"""
     return true;
   }
 
+  function isInExcludedContainer(el) {
+    if (!el || !el.closest) return false;
+    return Boolean(el.closest("[data-message-author-role], nav, aside, [role='dialog']"));
+  }
+
   function findComposer() {
     const selectors = [
       "#prompt-textarea",
@@ -1967,7 +2053,7 @@ _COMPOSER_HELPER_JS = r"""
     for (const sel of selectors) {
       const nodes = Array.from(document.querySelectorAll(sel));
       for (const el of nodes) {
-        if (!isVisible(el)) continue;
+        if (!isVisible(el) || isInExcludedContainer(el)) continue;
         if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
           if (el.disabled || el.readOnly) continue;
           return { el, kind: "textarea" };
@@ -1981,41 +2067,68 @@ _COMPOSER_HELPER_JS = r"""
     return null;
   }
 
-  function findSendButton() {
-    const selectors = [
+  function readComposerText(el, kind) {
+    if (!el) return "";
+    if (kind === "textarea") return String(el.value || "");
+    const ps = Array.from(el.querySelectorAll("p"));
+    if (ps.length > 0) {
+      return ps.map(p => (p.textContent || "")).join("\n");
+    }
+    return String(el.innerText || el.textContent || "");
+  }
+
+  function findSendButton(composerEl) {
+    const comp = composerEl || (findComposer() && findComposer().el) || null;
+    const compForm = comp && comp.closest ? comp.closest("form") : null;
+    const specificSelectors = [
       "button[data-testid='send-button']",
       "button[data-testid='composer-send-button']",
       "button[aria-label*='Send' i]",
-      "button[aria-label*='发送']",
-      "form button[type='submit']"
+      "button[aria-label*='发送']"
     ];
+    function isExcludedBtn(btn) {
+      const testId = String(btn.getAttribute("data-testid") || "").toLowerCase();
+      const label = String(btn.getAttribute("aria-label") || "").toLowerCase();
+      return (
+        testId.includes("stop") ||
+        testId.includes("attach") ||
+        testId.includes("voice") ||
+        testId.includes("speech") ||
+        label.includes("stop") ||
+        label.includes("停止") ||
+        label.includes("语音") ||
+        label.includes("附件")
+      );
+    }
     let disabledCandidate = null;
-    for (const sel of selectors) {
-      const nodes = Array.from(document.querySelectorAll(sel));
-      for (const btn of nodes) {
-        if (!isVisible(btn)) continue;
-        const testId = String(btn.getAttribute("data-testid") || "").toLowerCase();
-        const label = String(btn.getAttribute("aria-label") || "").toLowerCase();
-        if (
-          testId.includes("stop") ||
-          testId.includes("attach") ||
-          testId.includes("voice") ||
-          testId.includes("speech") ||
-          label.includes("stop") ||
-          label.includes("停止") ||
-          label.includes("语音") ||
-          label.includes("附件")
-        ) {
-          continue;
-        }
-        const disabled = Boolean(btn.disabled || btn.getAttribute("aria-disabled") === "true");
-        if (!disabled) {
-          return { btn, enabled: true };
-        }
-        if (!disabledCandidate) {
-          disabledCandidate = btn;
+    function scan(root, selectors, skipExcludedContainers) {
+      if (!root) return null;
+      for (const sel of selectors) {
+        const nodes = Array.from(root.querySelectorAll(sel));
+        for (const btn of nodes) {
+          if (!isVisible(btn)) continue;
+          if (skipExcludedContainers && isInExcludedContainer(btn)) continue;
+          if (isExcludedBtn(btn)) continue;
+          const disabled = Boolean(btn.disabled || btn.getAttribute("aria-disabled") === "true");
+          if (!disabled) {
+            return { btn, enabled: true };
+          }
+          if (!disabledCandidate) {
+            disabledCandidate = btn;
+          }
         }
       }
+      return null;
+    }
+    if (compForm) {
+      const hit = scan(compForm, specificSelectors, false);
+      if (hit) return hit;
+    }
+    const docHit = scan(document, specificSelectors, true);
+    if (docHit) return docHit;
+    if (compForm) {
+      const submitHit = scan(compForm, ["button[type='submit']"], false);
+      if (submitHit) return submitHit;
     }
     if (disabledCandidate) {
       return { btn: disabledCandidate, enabled: false };
@@ -2053,6 +2166,8 @@ def _build_fill_composer_js(question: str) -> str:
     }}
     el.dispatchEvent(new Event("change", {{ bubbles: true }}));
   }} else {{
+    // Single canonical DOM write path for ProseMirror/contenteditable:
+    // never dispatch beforeinput(insertText) after mutating DOM (would duplicate text).
     while (el.firstChild) {{
       el.removeChild(el.firstChild);
     }}
@@ -2077,19 +2192,17 @@ def _build_fill_composer_js(question: str) -> str:
       }}
     }} catch (_err) {{}}
     try {{
-      el.dispatchEvent(new InputEvent("beforeinput", {{ bubbles: true, composed: true, inputType: "insertText", data: text }}));
-    }} catch (_err) {{}}
-    try {{
       el.dispatchEvent(new InputEvent("input", {{ bubbles: true, composed: true, inputType: "insertText", data: text }}));
     }} catch (_err) {{
       el.dispatchEvent(new Event("input", {{ bubbles: true }}));
     }}
     el.dispatchEvent(new Event("change", {{ bubbles: true }}));
   }}
-  const sendInfo = findSendButton();
+  const sendInfo = findSendButton(el);
   return JSON.stringify({{
     ok: true,
     kind,
+    editorText: readComposerText(el, kind),
     hasSendButton: Boolean(sendInfo),
     sendEnabled: Boolean(sendInfo && sendInfo.enabled)
   }});
@@ -2118,11 +2231,16 @@ _CLEAR_AND_FOCUS_COMPOSER_JS = (
       if (sel) {
         const range = document.createRange();
         range.selectNodeContents(el);
-        range.collapse(false);
+        range.collapse(true);
         sel.removeAllRanges();
         sel.addRange(range);
       }
     } catch (_err) {}
+  }
+  try {
+    el.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "deleteContentBackward", data: null }));
+  } catch (_err) {
+    el.dispatchEvent(new Event("input", { bubbles: true }));
   }
   return JSON.stringify({ ok: true, kind });
 })()
@@ -2134,14 +2252,14 @@ _CLICK_SEND_BUTTON_JS = (
     "(() => {"
     + _COMPOSER_HELPER_JS
     + """
-  const sendInfo = findSendButton();
-  if (sendInfo && sendInfo.enabled && sendInfo.btn) {
-    sendInfo.btn.click();
-    return JSON.stringify({ ok: true, method: "button" });
-  }
   const found = findComposer();
   if (!found) {
     return JSON.stringify({ ok: false, reason: "composer_missing" });
+  }
+  const sendInfo = findSendButton(found.el);
+  if (sendInfo && sendInfo.enabled && sendInfo.btn) {
+    sendInfo.btn.click();
+    return JSON.stringify({ ok: true, method: "button" });
   }
   found.el.focus();
   return JSON.stringify({
@@ -2182,32 +2300,19 @@ def _cdp_insert_multiline_text(page: CDP, question: str, deadline: float) -> Non
             ready_call(page, "Input.insertText", {"text": line}, deadline)
         if idx + 1 < len(lines):
             # Shift+Enter inserts a newline without submitting the composer.
-            ready_call(
-                page,
-                "Input.dispatchKeyEvent",
-                {
-                    "type": "rawKeyDown",
+            for event_type in ("rawKeyDown", "char", "keyUp"):
+                params: dict[str, Any] = {
+                    "type": event_type,
                     "modifiers": 8,
                     "key": "Enter",
                     "code": "Enter",
                     "windowsVirtualKeyCode": 13,
                     "nativeVirtualKeyCode": 13,
-                },
-                deadline,
-            )
-            ready_call(
-                page,
-                "Input.dispatchKeyEvent",
-                {
-                    "type": "keyUp",
-                    "modifiers": 8,
-                    "key": "Enter",
-                    "code": "Enter",
-                    "windowsVirtualKeyCode": 13,
-                    "nativeVirtualKeyCode": 13,
-                },
-                deadline,
-            )
+                }
+                if event_type == "char":
+                    params["text"] = "\r"
+                    params["unmodifiedText"] = "\r"
+                ready_call(page, "Input.dispatchKeyEvent", params, deadline)
 
 
 def _cdp_press_enter(page: CDP, deadline: float) -> None:
@@ -2241,19 +2346,19 @@ def send_and_read_chatgpt_web_turn(
     base = _response_base(receipt)
     clean_question = str(question or "")
     if not clean_question.strip():
-        return {**base, "status": "unverified", "reason": "empty_question", "message": "目标提问为空，无法提交到网页。"}
+        return {**base, "status": "unverified", "reason": "empty_question", "message": "目标提问为空，无法提交到网页。", "dispatched": False}
     if not isinstance(prepared, dict) or prepared.get("status") != "prepared":
-        return {**base, "status": "error", "reason": "invalid_prepared_target", "message": "缺少已就绪的 ChatGPT 网页目标。"}
+        return {**base, "status": "error", "reason": "invalid_prepared_target", "message": "缺少已就绪的 ChatGPT 网页目标。", "dispatched": False}
 
     try:
         cdp_base, _host, cdp_port = validate_cdp_url(cdp_url)
         validated_origins = resolve_allowed_origins(allowed_origins)
     except ValueError as exc:
-        return {**base, "status": "error", "reason": "invalid_cdp_config", "message": str(exc)}
+        return {**base, "status": "error", "reason": "invalid_cdp_config", "message": str(exc), "dispatched": False}
 
     target_id = str(prepared.get("target_id") or "").strip()
     if not target_id:
-        return {**base, "status": "error", "reason": "missing_target_id", "message": "缺少目标标签页 ID。"}
+        return {**base, "status": "error", "reason": "missing_target_id", "message": "缺少目标标签页 ID。", "dispatched": False}
 
     prior_turn_count = max(0, int(prepared.get("prior_turn_count") or 0))
     exp_session = str(expected_session_id or prepared.get("session_id") or "").strip() or None
@@ -2271,6 +2376,7 @@ def send_and_read_chatgpt_web_turn(
             "status": "error",
             "reason": "cdp_unreachable",
             "message": f"无法连接本机 Chrome 调试端口（{cdp_base}）：{exc}",
+            "dispatched": False,
         }
     if target is None:
         return {
@@ -2278,6 +2384,7 @@ def send_and_read_chatgpt_web_turn(
             "status": "error",
             "reason": "target_closed",
             "message": "已准备的 ChatGPT 网页标签页已关闭，未能提交问题。",
+            "dispatched": False,
         }
 
     try:
@@ -2288,10 +2395,11 @@ def send_and_read_chatgpt_web_turn(
             "status": "error",
             "reason": "precheck_failed",
             "message": f"提交前检测 ChatGPT 网页失败：{type(exc).__name__}",
+            "dispatched": False,
         }
 
     if pre_info is None:
-        return {**base, "status": "unverified", "reason": "disallowed_page_url", "message": "目标页面已离开允许的 ChatGPT 域名。"}
+        return {**base, "status": "unverified", "reason": "disallowed_page_url", "message": "目标页面已离开允许的 ChatGPT 域名。", "dispatched": False}
     if pre_info.get("cloudflareChallenge"):
         return {
             **base,
@@ -2299,6 +2407,7 @@ def send_and_read_chatgpt_web_turn(
             "reason": "cloudflare_challenge",
             "message": "ChatGPT 网页出现 Cloudflare 安全验证，未提交问题，请在浏览器人工处理。",
             "page_url": str(pre_info.get("url") or ""),
+            "dispatched": False,
         }
     if pre_info.get("loginRequired"):
         return {
@@ -2307,6 +2416,7 @@ def send_and_read_chatgpt_web_turn(
             "reason": "login_required",
             "message": "ChatGPT 网页需要重新登录，未提交问题，请在浏览器人工登录。",
             "page_url": str(pre_info.get("url") or ""),
+            "dispatched": False,
         }
     if exp_session and pre_info.get("resolvedSessionId") != exp_session:
         return {
@@ -2315,6 +2425,16 @@ def send_and_read_chatgpt_web_turn(
             "reason": "session_mismatch",
             "message": "目标网页会话 ID 已变化，未提交问题。",
             "page_url": str(pre_info.get("url") or ""),
+            "dispatched": False,
+        }
+    if not exp_session and (pre_info.get("resolvedSessionId") or pre_info.get("turns")):
+        return {
+            **base,
+            "status": "not_ready",
+            "reason": "unexpected_existing_session",
+            "message": "新建 ChatGPT 对话页已进入已有会话，未提交问题。",
+            "page_url": str(pre_info.get("url") or ""),
+            "dispatched": False,
         }
     if pre_info.get("isStreaming"):
         return {
@@ -2323,6 +2443,7 @@ def send_and_read_chatgpt_web_turn(
             "reason": "page_busy",
             "message": "目标 ChatGPT 网页正在生成回答，未提交问题。",
             "page_url": str(pre_info.get("url") or ""),
+            "dispatched": False,
         }
     if not pre_info.get("hasComposer"):
         return {
@@ -2331,11 +2452,38 @@ def send_and_read_chatgpt_web_turn(
             "reason": "composer_missing",
             "message": "ChatGPT 网页未检测到可用的提问输入框，未提交问题。",
             "page_url": str(pre_info.get("url") or ""),
+            "dispatched": False,
         }
+
+    # Synchronize prior_turn_count from the live pre-dispatch inspection snapshot.
+    prior_turn_count = max(prior_turn_count, len(pre_info.get("turns") or []))
 
     # Fill and dispatch ONCE (never auto-resend after dispatch).
     dispatch_deadline = min(deadline, time.monotonic() + 10.0)
-    page = cdp_connect(target["webSocketDebuggerUrl"], cdp_port, timeout=min(5.0, max(0.2, dispatch_deadline - time.monotonic())))
+    try:
+        page = cdp_connect(target["webSocketDebuggerUrl"], cdp_port, timeout=min(5.0, max(0.2, dispatch_deadline - time.monotonic())))
+    except Exception as exc:
+        return {
+            **base,
+            "status": "error",
+            "reason": "cdp_connect_failed",
+            "message": f"提交前连接 ChatGPT 网页失败（{type(exc).__name__}），未提交问题。",
+            "dispatched": False,
+        }
+
+    def _poll_click_send(max_wait: float) -> dict[str, Any]:
+        click_limit = min(dispatch_deadline, time.monotonic() + max(0.0, max_wait))
+        last_click: dict[str, Any] = {"ok": False, "reason": "send_button_missing"}
+        while True:
+            last_click = _eval_json_on_page(page, _CLICK_SEND_BUTTON_JS, dispatch_deadline)
+            if last_click.get("ok") or last_click.get("reason") == "composer_missing":
+                return last_click
+            now_inner = time.monotonic()
+            if now_inner >= click_limit:
+                return last_click
+            time.sleep(min(0.06, max(0.0, click_limit - now_inner)))
+
+    dispatch_attempted = False
     try:
         fill_res = _eval_json_on_page(page, _build_fill_composer_js(clean_question), dispatch_deadline)
         if not fill_res.get("ok"):
@@ -2343,22 +2491,35 @@ def send_and_read_chatgpt_web_turn(
                 **base,
                 "status": "not_ready",
                 "reason": str(fill_res.get("reason") or "fill_failed"),
-                "message": "未能向 ChatGPT 网页输入框填入问题，原轮次保持待核对。",
+                "message": "未能向 ChatGPT 网页输入框填入问题，未提交问题。",
+                "dispatched": False,
             }
 
-        # Give reactive frameworks a brief moment to enable the send button.
-        if fill_res.get("hasSendButton") and not fill_res.get("sendEnabled"):
-            time.sleep(0.08)
-            click_res = _eval_json_on_page(page, _CLICK_SEND_BUTTON_JS, dispatch_deadline)
-            if not click_res.get("ok") and click_res.get("reason") == "send_button_disabled" and fill_res.get("kind") == "contenteditable":
-                # Fallback for strict ProseMirror state sync via native CDP Input.insertText (no clipboard).
-                clear_res = _eval_json_on_page(page, _CLEAR_AND_FOCUS_COMPOSER_JS, dispatch_deadline)
-                if clear_res.get("ok"):
-                    _cdp_insert_multiline_text(page, clean_question, dispatch_deadline)
-                    time.sleep(0.1)
-                    click_res = _eval_json_on_page(page, _CLICK_SEND_BUTTON_JS, dispatch_deadline)
-        else:
-            click_res = _eval_json_on_page(page, _CLICK_SEND_BUTTON_JS, dispatch_deadline)
+        text_matches = normalize_question_exact(fill_res.get("editorText")) == normalize_question_exact(clean_question)
+        click_res: dict[str, Any] = {"ok": False, "reason": "text_mismatch"}
+        if text_matches:
+            dispatch_attempted = True
+            if fill_res.get("hasSendButton") and fill_res.get("sendEnabled"):
+                click_res = _poll_click_send(0.0)
+            else:
+                # Reactive UIs may render send-button asynchronously (replacing voice button) or enable it shortly after input.
+                click_res = _poll_click_send(0.6)
+
+        if not click_res.get("ok") and click_res.get("reason") != "composer_missing":
+            # Previous poll confirmed send button was never clicked; safe to fallback via CDP Input.insertText.
+            dispatch_attempted = False
+            clear_res = _eval_json_on_page(page, _CLEAR_AND_FOCUS_COMPOSER_JS, dispatch_deadline)
+            if not clear_res.get("ok"):
+                return {
+                    **base,
+                    "status": "not_ready",
+                    "reason": str(clear_res.get("reason") or "composer_missing"),
+                    "message": "提交时 ChatGPT 网页输入框已消失，未提交问题。",
+                    "dispatched": False,
+                }
+            _cdp_insert_multiline_text(page, clean_question, dispatch_deadline)
+            dispatch_attempted = True
+            click_res = _poll_click_send(0.6)
 
         if not click_res.get("ok"):
             if click_res.get("reason") == "composer_missing":
@@ -2366,11 +2527,21 @@ def send_and_read_chatgpt_web_turn(
                     **base,
                     "status": "not_ready",
                     "reason": "composer_missing",
-                    "message": "提交时 ChatGPT 网页输入框已消失，原轮次保持待核对。",
+                    "message": "提交时 ChatGPT 网页输入框已消失，未提交问题。",
+                    "dispatched": False,
                 }
-            # Enter-key fallback when no clickable send button is exposed.
+            # Final Enter-key fallback when no clickable send button is exposed.
+            dispatch_attempted = True
             _cdp_press_enter(page, dispatch_deadline)
     except Exception as exc:
+        if not dispatch_attempted:
+            return {
+                **base,
+                "status": "error",
+                "reason": "fill_failed",
+                "message": f"向 ChatGPT 网页填入问题失败（{type(exc).__name__}），未提交问题。",
+                "dispatched": False,
+            }
         return {
             **base,
             "status": "pending_verification",
@@ -2387,7 +2558,7 @@ def send_and_read_chatgpt_web_turn(
     last_candidate: tuple[str, str] | None = None
     stable_count = 0
     saw_streaming = False
-    saw_incomplete = True
+    saw_incomplete = False
     did_final_sample = False
     last_reason = "user_message_not_observed"
     last_message = "已向 ChatGPT 网页发出提问，但等待回答超时，不会自动重发，原轮次保持待核对，可稍后右键读取。"
@@ -2406,6 +2577,7 @@ def send_and_read_chatgpt_web_turn(
                 "status": "pending_verification",
                 "reason": last_reason,
                 "message": last_message,
+                "dispatched": True,
             }
 
         try:
@@ -2417,7 +2589,7 @@ def send_and_read_chatgpt_web_turn(
             last_reason = "target_unreachable"
             last_message = "与 ChatGPT 网页标签页的连接中断，不会自动重发，原轮次保持待核对，可稍后右键读取。"
             if did_final_sample or time.monotonic() >= deadline:
-                return {**base, "status": "pending_verification", "reason": last_reason, "message": last_message}
+                return {**base, "status": "pending_verification", "reason": last_reason, "message": last_message, "dispatched": True}
             time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
             if time.monotonic() >= deadline:
                 did_final_sample = True
@@ -2437,9 +2609,10 @@ def send_and_read_chatgpt_web_turn(
                     "reason": "login_required",
                     "message": "ChatGPT 网页跳转至登录页，不会自动重发，原轮次保持待核对。",
                     "page_url": actual_target_url,
+                    "dispatched": True,
                 }
             if did_final_sample or time.monotonic() >= deadline:
-                return {**base, "status": "pending_verification", "reason": last_reason, "message": last_message}
+                return {**base, "status": "pending_verification", "reason": last_reason, "message": last_message, "dispatched": True}
             time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
             if time.monotonic() >= deadline:
                 did_final_sample = True
@@ -2452,6 +2625,7 @@ def send_and_read_chatgpt_web_turn(
                 "reason": "cloudflare_challenge",
                 "message": "提交后页面出现 Cloudflare 安全验证，不会自动重发，原轮次保持待核对。",
                 "page_url": str(page_info.get("url") or ""),
+                "dispatched": True,
             }
         if page_info.get("loginRequired"):
             return {
@@ -2460,6 +2634,7 @@ def send_and_read_chatgpt_web_turn(
                 "reason": "login_required",
                 "message": "提交后页面需要重新登录，不会自动重发，原轮次保持待核对。",
                 "page_url": str(page_info.get("url") or ""),
+                "dispatched": True,
             }
 
         turns = page_info.get("turns") or []
@@ -2478,6 +2653,7 @@ def send_and_read_chatgpt_web_turn(
                     "reason": last_reason,
                     "message": last_message,
                     "page_url": str(page_info.get("url") or ""),
+                    "dispatched": True,
                 }
             time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
             if time.monotonic() >= deadline:
@@ -2491,6 +2667,7 @@ def send_and_read_chatgpt_web_turn(
                 "reason": "ambiguous_question",
                 "message": "网页新轮次中出现多条相同问题，存在歧义，原轮次保持待核对。",
                 "page_url": str(page_info.get("url") or ""),
+                "dispatched": True,
             }
 
         session_id = str(page_info.get("resolvedSessionId") or "")
@@ -2506,6 +2683,7 @@ def send_and_read_chatgpt_web_turn(
                     "reason": last_reason,
                     "message": last_message,
                     "page_url": str(page_info.get("url") or ""),
+                    "dispatched": True,
                 }
             time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
             if time.monotonic() >= deadline:
@@ -2519,6 +2697,7 @@ def send_and_read_chatgpt_web_turn(
                 "reason": "session_mismatch",
                 "message": "网页会话 ID 与已绑定会话不一致，已拒绝回填，原轮次保持待核对。",
                 "page_url": str(page_info.get("url") or ""),
+                "dispatched": True,
             }
 
         matched_turn = matches[0]
@@ -2543,6 +2722,7 @@ def send_and_read_chatgpt_web_turn(
                     "reason": last_reason,
                     "message": last_message,
                     "page_url": str(page_info.get("url") or ""),
+                    "dispatched": True,
                 }
             time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
             if time.monotonic() >= deadline:
@@ -2580,6 +2760,7 @@ def send_and_read_chatgpt_web_turn(
                 },
                 "page_url": str(page_info.get("url") or ""),
                 "page_title": str(page_info.get("title") or ""),
+                "dispatched": True,
             }
 
         if did_final_sample or time.monotonic() >= deadline:
@@ -2590,6 +2771,7 @@ def send_and_read_chatgpt_web_turn(
                 "reason": reason,
                 "message": "未能确认 ChatGPT 网页回答已稳定完成，不会自动重发，原轮次保持待核对，可稍后右键读取。",
                 "page_url": str(page_info.get("url") or ""),
+                "dispatched": True,
             }
         time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
         if time.monotonic() >= deadline:
@@ -2619,6 +2801,7 @@ def main_submit() -> int:
             expected_session_url=req1.get("expected_session_url"),
             allowed_origins=prep_allowed_origins,
             base_url=req1.get("base_url"),
+            excluded_target_ids=req1.get("excluded_target_ids"),
             timeout=float(req1.get("timeout") or 15.0),
             poll_interval=float(req1.get("poll_interval") or 0.2),
         )

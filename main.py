@@ -744,6 +744,9 @@ class ChatFrame(
         self._desktop_web_workers = set()
         self._desktop_web_preparations = {}
         self._desktop_web_reads = set()
+        self._desktop_web_active_targets = set()
+        self._desktop_web_target_lock = threading.Lock()
+        self._desktop_web_blank_prepare_lock = threading.Lock()
         self._close_admission_lock = threading.Lock()
         self._accepted_background_callbacks = 0
         self._agy_terminal_writes = 0
@@ -1398,6 +1401,8 @@ class ChatFrame(
         if not active:
             self._release_execution_focus_lease()
             self._cancel_chat_navigation_focus()
+        elif not getattr(self, "_closing", False) and self._current_tool() == "chatgpt_web":
+            self._request_chatgpt_web_catalog(force_refresh=True, update_status=False)
         event.Skip()
 
                         # Content pagination does not change the readable identity.

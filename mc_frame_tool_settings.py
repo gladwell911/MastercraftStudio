@@ -137,6 +137,7 @@ class ChatToolSettingsMixin:
         self._kimi_settings_catalog_error = ""
         self._kimi_permission = "auto"
         self._kimi_permission_items = {}
+        self._chatgpt_web_last_state = None
         self.tool_combo = wx.ComboBox(panel, style=wx.CB_READONLY, size=(100, -1), name="工具")
         self.model_combo = ChatModelCombo(panel, self)
         self.reasoning_combo = wx.ComboBox(panel, style=wx.CB_READONLY, size=(104, -1), name="推理强度")
@@ -150,7 +151,7 @@ class ChatToolSettingsMixin:
 
     def _tool_settings_options(self, tool, *, chat=None):
         if tool == "chatgpt_web":
-            return web_chat_worker.catalog()
+            return web_chat_worker.catalog(allow_network=False)
         if tool == "codex":
             if self._codex_settings_catalog:
                 return self._codex_settings_catalog
@@ -400,8 +401,16 @@ class ChatToolSettingsMixin:
             if not self._kimi_settings_catalog:
                 self._restored_tool_settings = dict(selected)
             self._request_kimi_settings_catalog()
-        if tool == "chatgpt_web" and web_chat_worker.enabled():
-            self._restore_tool_setting_choices(selected)
+        if tool == "chatgpt_web":
+            web_state = web_chat_worker.resolve_state(allow_network=False)
+            self._chatgpt_web_last_state = (web_state["mode"], web_state["reason"])
+            if web_state["mode"] and not web_state["reason"]:
+                self._restore_tool_setting_choices(selected)
+            else:
+                self._restored_tool_settings = dict(selected)
+                self._refresh_tool_setting_choices(selected)
+            if web_state["stale"]:
+                self._request_chatgpt_web_catalog(force_refresh=False, update_status=False)
         elif ((tool == "codex" and self._codex_settings_catalog)
                 or (tool == "kimi" and self._kimi_settings_catalog)):
             if allow_fallback:
@@ -436,7 +445,10 @@ class ChatToolSettingsMixin:
                 self._codex_settings_explicit = True
         self._on_model_changed(None)
         if tool == "chatgpt_web":
-            self.SetStatusText(web_chat_worker.status())
+            web_state = web_chat_worker.resolve_state(allow_network=False)
+            self._chatgpt_web_last_state = (web_state["mode"], web_state["reason"])
+            self.SetStatusText(web_chat_worker.status_for_state(web_state))
+            self._request_chatgpt_web_catalog(force_refresh=True, update_status=True)
         if tool == "codex":
             self._request_codex_settings_catalog()
         elif tool == "agy":
@@ -488,6 +500,49 @@ class ChatToolSettingsMixin:
             self._request_agy_settings_catalog()
         elif self._current_tool() == "kimi":
             self._request_kimi_settings_catalog()
+        elif self._current_tool() == "chatgpt_web":
+            self._request_chatgpt_web_catalog(force_refresh=True, update_status=True)
+
+    def _request_chatgpt_web_catalog(self, *, force_refresh=False, update_status=False):
+        if getattr(self, "_closing", False):
+            return
+        web_chat_worker.refresh_probe_async(
+            lambda state: self._call_after_if_alive(self._apply_chatgpt_web_catalog, state, update_status),
+            force_refresh=force_refresh,
+        )
+
+    def _apply_chatgpt_web_catalog(self, state, update_status=False):
+        if getattr(self, "_closing", False) or self._current_tool() != "chatgpt_web":
+            return
+        if not isinstance(state, dict) or state.get("env_key") != web_chat_worker._probe_env_key():
+            return
+        # Never downgrade the visible combo while a web submission is mid-prepare, or admit() would misread it as user change.
+        if getattr(self, "_desktop_web_preparations", None) and (not state.get("mode") or state.get("reason")):
+            return
+        state_sig = (str(state.get("mode") or ""), str(state.get("reason") or ""))
+        prev_sig = getattr(self, "_chatgpt_web_last_state", None)
+        self._chatgpt_web_last_state = state_sig
+        expected_labels = [label for _, label in web_chat_worker.catalog_for_state(state).get("models", ())]
+        combo_changed = list(self.model_combo.GetItems()) != expected_labels
+        if state_sig != prev_sig or combo_changed:
+            if state.get("mode") and not state.get("reason"):
+                restored = self._restored_tool_settings
+                self._restored_tool_settings = {}
+                if restored:
+                    if self._restored_tool_settings_fallback:
+                        self._refresh_tool_setting_choices(restored, notify_fallback=True)
+                    else:
+                        self._restore_tool_setting_choices(restored)
+                else:
+                    self._refresh_tool_setting_choices(self._pending_tool_settings())
+            else:
+                self._refresh_tool_setting_choices()
+            if not getattr(self, "_desktop_web_preparations", None) and not getattr(self, "_desktop_web_workers", None):
+                self.SetStatusText(web_chat_worker.status_for_state(state))
+        elif update_status and not getattr(self, "_desktop_web_preparations", None) and not getattr(self, "_desktop_web_workers", None):
+            bar = self.GetStatusBar() if hasattr(self, "GetStatusBar") else None
+            if bar is not None and not (bar.GetStatusText() or "").strip():
+                self.SetStatusText(web_chat_worker.status_for_state(state))
 
     def _request_kimi_settings_catalog(self):
         if self._kimi_settings_catalog or self._kimi_settings_loading:

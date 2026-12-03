@@ -11,8 +11,10 @@ for path in (ROOT, ROOT / "tests"):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
+import chatgpt_web_reader
 import main
 import mc_frame_native_history
+import web_chat_worker
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -83,6 +85,13 @@ def disable_system_hooks(monkeypatch):
     monkeypatch.delenv("CLAUDECODE_REMOTE_CONTROL_HOST", raising=False)
     monkeypatch.delenv("CLAUDECODE_REMOTE_CONTROL_PORT", raising=False)
     monkeypatch.delenv("CLAUDECODE_REMOTE_CONTROL_DOMAIN", raising=False)
+    monkeypatch.delenv("MC_CHATGPT_CDP_URL", raising=False)
+    monkeypatch.delenv("MC_CHATGPT_ALLOWED_ORIGINS", raising=False)
+    monkeypatch.setenv("MC_CHATGPT_DISABLE_DEFAULT_PROBE", "1")
+    monkeypatch.setattr(chatgpt_web_reader, "DEFAULT_CDP_URL", "http://127.0.0.1:1")
+    web_chat_worker.invalidate_probe_cache()
+    yield
+    web_chat_worker.invalidate_probe_cache()
 
 
 @pytest.fixture(autouse=True)
