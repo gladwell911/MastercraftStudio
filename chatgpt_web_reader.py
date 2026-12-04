@@ -362,15 +362,38 @@ _INSPECT_PAGE_JS = r"""
   }
 
   function findMessageNodes() {
-    const all = Array.from(document.querySelectorAll("[data-message-author-role]"));
-    return all.filter(node => {
+    const all = Array.from(document.querySelectorAll(
+      "[data-message-author-role], [data-user-message-bubble], [data-chatgpt-assistant-response]"
+    ));
+    const entries = [];
+    for (const node of all) {
+      let role = String(node.getAttribute("data-message-author-role") || "").toLowerCase();
+      let messageId = String(node.getAttribute("data-message-id") || "");
+      if (!role) {
+        if (node.hasAttribute("data-user-message-bubble")) role = "user";
+        else if (node.hasAttribute("data-chatgpt-assistant-response")) role = "assistant";
+        if (!role) continue;
+        if (!isVisible(node)) continue;
+        if (!messageId) {
+          const respBody = node.hasAttribute("data-response-body") ? node : node.querySelector("[data-response-body]");
+          if (respBody) messageId = String(respBody.getAttribute("data-response-body") || "");
+        }
+      }
+      if (!role) continue;
+      let nested = false;
       let p = node.parentElement;
       while (p) {
-        if (p.hasAttribute && p.hasAttribute("data-message-author-role")) return false;
+        if (p.hasAttribute && (
+          p.hasAttribute("data-message-author-role") ||
+          (role === "user" && p.hasAttribute("data-user-message-bubble")) ||
+          (role === "assistant" && p.hasAttribute("data-chatgpt-assistant-response"))
+        )) { nested = true; break; }
         p = p.parentElement;
       }
-      return true;
-    });
+      if (nested) continue;
+      entries.push({ node, role, messageId });
+    }
+    return entries;
   }
 
   const messageNodes = findMessageNodes();
@@ -821,10 +844,10 @@ _INSPECT_PAGE_JS = r"""
   }
 
   function extractAssistantMarkdown(node) {
-    const containers = Array.from(node.querySelectorAll(".markdown, .prose, [data-message-content]")).filter(c => {
+    const containers = Array.from(node.querySelectorAll(".markdown, .prose, [data-message-content], [data-response-body]")).filter(c => {
       let p = c.parentElement;
       while (p && p !== node) {
-        if (p.matches && p.matches(".markdown, .prose, [data-message-content]")) return false;
+        if (p.matches && p.matches(".markdown, .prose, [data-message-content], [data-response-body]")) return false;
         p = p.parentElement;
       }
       return true;
@@ -844,6 +867,11 @@ _INSPECT_PAGE_JS = r"""
     if (node.querySelector(".result-streaming, [data-is-streaming='true'], [data-streaming='true'], [data-turn-complete='false']")) {
       return true;
     }
+    const turnStateRoot = node.closest ? node.closest("[data-talvt-turn-state]") : null;
+    if (turnStateRoot) {
+      const st = String(turnStateRoot.getAttribute("data-talvt-turn-state") || "").toLowerCase();
+      if (st && st !== "complete" && st !== "completed") return true;
+    }
     const turnRoot = node.closest ? node.closest("article, [data-testid^='conversation-turn-']") : null;
     if (turnRoot) {
       if (turnRoot.getAttribute("data-is-streaming") === "true" || turnRoot.getAttribute("data-turn-complete") === "false") {
@@ -862,12 +890,13 @@ _INSPECT_PAGE_JS = r"""
   const hasStopButton = stopSelectors.some(sel => Array.from(document.querySelectorAll(sel)).some(isVisible));
   const hasGlobalStreaming = Boolean(
     hasStopButton ||
-    document.querySelector(".result-streaming, [data-is-streaming='true'], [data-streaming='true']")
+    document.querySelector(".result-streaming, [data-is-streaming='true'], [data-streaming='true'], [data-talvt-turn-state]:not([data-talvt-turn-state='complete'])")
   );
 
-  const messages = messageNodes.map(node => {
-    const role = String(node.getAttribute("data-message-author-role") || "").toLowerCase();
-    const messageId = String(node.getAttribute("data-message-id") || "");
+  const messages = messageNodes.map(entry => {
+    const role = entry.role;
+    const messageId = entry.messageId;
+    const node = entry.node;
     if (role === "user") {
       return {
         role: "user",
@@ -897,7 +926,7 @@ _INSPECT_PAGE_JS = r"""
 
   function isInExcludedContainer(el) {
     if (!el || !el.closest) return false;
-    return Boolean(el.closest("[data-message-author-role], nav, aside, [role='dialog']"));
+    return Boolean(el.closest("[data-message-author-role], [data-user-message-bubble], [data-chatgpt-assistant-response], [data-response-body], nav, aside, [role='dialog']"));
   }
 
   const composerSelectors = [
@@ -2035,7 +2064,7 @@ _COMPOSER_HELPER_JS = r"""
 
   function isInExcludedContainer(el) {
     if (!el || !el.closest) return false;
-    return Boolean(el.closest("[data-message-author-role], nav, aside, [role='dialog']"));
+    return Boolean(el.closest("[data-message-author-role], [data-user-message-bubble], [data-chatgpt-assistant-response], [data-response-body], nav, aside, [role='dialog']"));
   }
 
   function findComposer() {
