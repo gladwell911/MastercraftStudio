@@ -1,6 +1,6 @@
 # 当前交接
 
-更新日期 2026-12-03。源码工作树为 `D:/code/sj/mc`，`main` 跟踪 `origin/main`。日常 MC 运行自 `D:/code/cx/mc/mc.exe`。
+更新日期 2026-12-04。源码工作树为 `D:/code/sj/mc`，`main` 跟踪 `origin/main`。日常 MC 运行自 `D:/code/cx/mc/mc.exe`。
 
 ## 桌面网页版工具与直连问答
 
@@ -27,17 +27,18 @@
   - 新增 `tests/test_chatgpt_web_live_submit.py`：**29/29 全部通过**（真实 Chrome + 真实 CDP + 可交互仿真 `chatgpt.com` + 真实 wx + 临时 SQLite，覆盖默认无环境变量自动发现、新建/续聊/同问续聊、多聊天并发标签页互斥、延迟 `send-button` / `Input.insertText` 多行与 Enter 回退、Cloudflare/未登录/busy/未派发失败恢复草稿、切聊保焦点、超时右键补回、真实 `_on_close` 回收 Worker 及测试隔离防误发）。
   - 新增 `tests/test_chatgpt_web_answer_readback.py`：**8/8 全部通过**。
   - 完整串行结果：**144 通过，2 跳过，2 失败**（124.91 秒）。2 跳过为独立 Codex 运行时用例；2 失败为既有 `tests/test_local_web_chat_ui_automation.py` 两条 `press_alt_a` 用例在当前无交互前台桌面会话返回 `GetForegroundWindow() == None`。
-- **真实 `chatgpt.com` 实机验收待执行**：当前无头 `ChromeAutomationProfile`（`127.0.0.1:9222`）打开 `https://chatgpt.com/` 被 Cloudflare `"请稍候…"` 拦住（严禁自动绕过），需用户在可见专用 Chrome 完成一次验证与登录后直接实机验证。
+- **真实 `chatgpt.com` 实机验收已完成（2026-12-04）**：可见专用 Chrome（`ChromeAutomationProfile`，`127.0.0.1:9222`）人工完成 Cloudflare 验证与登录后，全自动完成新建聊天、带唯一标记的多行中文提问、自动回填与同会话续问。首验发现 ChatGPT 前端改版：消息节点不再使用 `data-message-author-role`，读取器识别到 0 条消息，轮次卡在「网页处理结果待确认」。修复 `chatgpt_web_reader.py`：新增 `[data-user-message-bubble]`（用户）、`[data-chatgpt-assistant-response]`（助手）与 `[data-response-body]`（正文容器与消息 ID）选择器并保留旧选择器兼容，新 DOM 节点加可见性过滤排除导航栏隐藏镜像，流式判断新增 `[data-talvt-turn-state]`（非 `complete` 视为生成中）。修复后：协议级读取返回 `ok/completed` 且 Markdown 完整（段落、加粗列表）；两套测试 37/37 通过无回归；GUI 首问约 9 秒自动回填真实回答；续问经 CDP 确认复用同一 `/c/<id>` 标签页未新开并正常回填。
+- 验收附带观察（未计入产品缺陷）：被拒续聊的草稿在点「新聊天」后短时间内仍留在输入框，快速连续操作会污染新问题；UIA 右键未弹出上下文菜单、长轮询出现过一次查询卡死，均为自动化层现象。
 
 ```powershell
 .venv/Scripts/python.exe -m pytest -q -rs -p no:faulthandler tests/test_chatgpt_web_live_submit.py tests/test_chatgpt_web_answer_readback.py tests/test_local_web_chat_ui_automation.py tests/test_chatgpt_web_admission.py tests/test_worker_launcher.py tests/test_chat_tool_settings_ui_automation.py tests/test_main_remote_routes.py::test_remote_model_list_returns_visible_combo_order
 ```
 
-### 下一步：配置专用 Chrome 并直接实机提问收答
+### 下一步
 
-1. **配置专用 Chrome**：以 `--user-data-dir="%LOCALAPPDATA%\ChromeAutomationProfile" --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222` 启动可见 Chrome，打开 `https://chatgpt.com/`，人工完成 Cloudflare 验证并登录账号。
-2. **直接在 MC 提问并验收续聊**：在 `D:/code/sj/mc` 运行 `.venv/Scripts/python.exe main.py`（无需设置环境变量），选择「ChatGPT 网页版」→ 新建聊天 → 输入带唯一标记的多段/中文问题发送，核对网页发问、MC 自动回填完整 Markdown（段落/列表/链接/代码块）、详情与历史重开，再发第 2 轮验证同会话续聊。
-3. **在已解锁桌面复跑两条 `press_alt_a` 既有回归**：`.venv/Scripts/python.exe -m pytest -q -p no:faulthandler tests/test_local_web_chat_ui_automation.py -k alt_a`。
+1. **补回首验挂起轮次**：首个聊天中遗留一条「网页处理结果待确认」轮次，可在 MC 右键菜单选「从 ChatGPT 网页读取回答」手动补回（协议层已验证可行）。
+2. **在已解锁桌面复跑两条 `press_alt_a` 既有回归**：`.venv/Scripts/python.exe -m pytest -q -p no:faulthandler tests/test_local_web_chat_ui_automation.py -k alt_a`。
+3. 站点模型/推理强度选择、RC 手机端完整问答、附件与冻结包仍待后续；日常安装包未更新。
 
 ## 2026-12-01 AGY 首发、终答、方舟标题与跨端附件
 
